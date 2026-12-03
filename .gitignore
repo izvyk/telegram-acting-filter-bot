@@ -1,0 +1,10 @@
+__pycache__/
+*.egg-info/
+result
+result-*
+# Local runs: Telegram sessions give full access to the account.
+state/
+*.session
+*.session-journal
+.env
+.claude/
