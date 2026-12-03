@@ -46,8 +46,9 @@
 ```nix
 services.casting-filter = {
   enable = true;
-  ownerId = 123456789;  # числовой Telegram ID актёра (@userinfobot)
-  environmentFile = "/run/secrets/casting-filter";  # TG_API_ID, TG_API_HASH, BOT_TOKEN, LLM_API_KEY
+  # TG_API_ID, TG_API_HASH, BOT_TOKEN, LLM_API_KEY и OWNER_ID
+  # (числовой Telegram ID актёра, его показывает @userinfobot)
+  environmentFile = "/run/secrets/casting-filter";
 };
 ```
 

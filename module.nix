@@ -68,16 +68,10 @@ in
       type = lib.types.path;
       description = ''
         File with the secrets, one VAR=value per line: TG_API_ID, TG_API_HASH
-        (my.telegram.org), BOT_TOKEN (@BotFather), LLM_API_KEY.
-      '';
-    };
-
-    ownerId = lib.mkOption {
-      type = lib.types.int;
-      example = 123456789;
-      description = ''
-        The actor's numeric Telegram id (@userinfobot shows it). The bot talks
-        to nobody else; strangers are logged with their id.
+        (my.telegram.org), BOT_TOKEN (@BotFather), LLM_API_KEY, and OWNER_ID:
+        the actor's numeric Telegram id (@userinfobot shows it), the only one
+        the bot talks to. Not a secret, but it identifies a person, so it
+        stays out of the Nix config.
       '';
     };
 
@@ -107,7 +101,6 @@ in
           --unit=casting-filter-login \
           -p DynamicUser=yes -p StateDirectory=casting-filter -p StateDirectoryMode=0700 \
           -p UMask=0077 -p EnvironmentFile=${cfg.environmentFile} \
-          --setenv=OWNER_ID=${toString cfg.ownerId} \
           ${lib.getExe cfg.package} login
       '')
     ];
@@ -121,7 +114,6 @@ in
       # for an hour — it just comes back.
       startLimitIntervalSec = 0;
       environment = cfg.settings // {
-        OWNER_ID = toString cfg.ownerId;
         PYTHONUNBUFFERED = "1";
       };
 
