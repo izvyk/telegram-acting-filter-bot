@@ -22,7 +22,6 @@ class Config:
 
     # The actor's numeric Telegram id: the only one the bot talks to.
     owner_id: int
-    folder: str
 
     # LLM: any OpenAI-compatible endpoint.
     llm_base_url: str
@@ -42,7 +41,6 @@ class Config:
             bot_token=_req("BOT_TOKEN"),
             llm_api_key=_req("LLM_API_KEY"),
             owner_id=int(_req("OWNER_ID")),
-            folder=os.environ.get("TG_FOLDER", "Кастинги"),
             llm_base_url=os.environ.get("LLM_BASE_URL", "https://api.haimaker.ai/v1"),
             llm_model=os.environ.get("LLM_MODEL", "meta/muse-spark-1.3-contributor"),
             llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "max").strip(),

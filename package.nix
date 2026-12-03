@@ -18,7 +18,6 @@ python3Packages.buildPythonApplication {
   dependencies = with python3Packages; [
     telethon
     openai
-    segno
   ];
 
   pythonImportsCheck = [ "casting_filter.app" ];

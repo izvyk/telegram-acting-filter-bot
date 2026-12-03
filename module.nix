@@ -85,17 +85,33 @@ in
       type = with lib.types; attrsOf str;
       default = { };
       example = {
-        TG_FOLDER = "Кастинги";
-        LLM_REASONING_EFFORT = "max";
+        LLM_REASONING_EFFORT = "high";
       };
       description = ''
-        Other environment variables, see casting_filter/config.py: TG_FOLDER,
+        Other environment variables, see casting_filter/config.py:
         LLM_BASE_URL, LLM_MODEL, LLM_REASONING_EFFORT, LOG_LEVEL.
       '';
     };
   };
 
   config = lib.mkIf cfg.enable {
+    # `doas casting-filter-login`: log in the account the bot reads channels
+    # with (phone, code, cloud password), into the service's own state. The
+    # service is stopped meanwhile: both would use the same session file.
+    environment.systemPackages = [
+      (pkgs.writeShellScriptBin "casting-filter-login" ''
+        set -eu
+        ${config.systemd.package}/bin/systemctl stop casting-filter
+        trap '${config.systemd.package}/bin/systemctl start casting-filter' EXIT
+        ${config.systemd.package}/bin/systemd-run --pty --wait --collect --quiet \
+          --unit=casting-filter-login \
+          -p DynamicUser=yes -p StateDirectory=casting-filter -p StateDirectoryMode=0700 \
+          -p UMask=0077 -p EnvironmentFile=${cfg.environmentFile} \
+          --setenv=OWNER_ID=${toString cfg.ownerId} \
+          ${lib.getExe cfg.package} login
+      '')
+    ];
+
     systemd.services.casting-filter = {
       description = "Casting filter bot";
       wantedBy = [ "multi-user.target" ];

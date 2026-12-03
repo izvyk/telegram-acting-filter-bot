@@ -1,26 +1,27 @@
 """Two Telegram clients in one process.
 
-- `user`: the actor's own account (MTProto user session). Reads the channels of
-  one chat folder; bots can't read channels they aren't admins of.
-- `bot`: the actor's bot. Talks only to him: QR login, his profile, and the
-  castings that may fit.
+- `user`: a Telegram account logged in on the server (`casting-filter login`).
+  Ideally a separate reader account that joins the actor's shared folder; it
+  can also be the actor's own account, then the folder is simply his.
+- `bot`: the actor's bot. Talks only to him: his profile, the link to his
+  folder, and the castings that may fit.
 
 Leaning towards sending: a missed casting is worse than an extra message.
 """
 
 import asyncio
 import datetime as dt
+import getpass
 import hashlib
 import html
-import io
 import logging
 import os
 import re
+import sys
 import time
 from dataclasses import dataclass, field
 
 import openai
-import segno
 from telethon import TelegramClient, errors, events, functions, types, utils
 
 from .config import Config
@@ -29,7 +30,7 @@ from .store import Store
 
 log = logging.getLogger("casting_filter")
 
-# How the session shows up in the actor's Settings → Devices.
+# How the session shows up in the account's Settings → Devices.
 USER_DEVICE = {"device_model": "Casting filter", "system_version": "NixOS", "app_version": "0.1"}
 # Telethon's default gives up after 5 reconnects a second apart and stays
 # disconnected: a 5-minute home internet outage would kill both clients.
@@ -44,7 +45,6 @@ MAX_AGE = 3 * 86400  # s; older posts are skipped (e.g. after the server was off
 MIN_TEXT = 15  # chars; shorter posts without photos are chatter ("+", "спасибо")
 PHOTO_TEXT_DEDUP = 200  # chars; a photo post's text this long identifies the casting
 MAX_ATTEMPTS = 3  # per post, then it's sent unchecked
-QR_LOGIN_TIMEOUT = 300  # s
 MAX_IMAGES = 3  # per post, for the model
 MAX_PHOTO_BYTES = 1_000_000  # the largest JPEG size of a photo we download
 EXCERPT = 900  # chars of the post quoted in the bot's message
@@ -52,21 +52,21 @@ TG_CONCURRENCY = 3  # parallel history requests
 LLM_CONCURRENCY = 4
 LLM_DOWN_WARN = 3600  # s without a single successful classification
 
+# A shared folder link: https://t.me/addlist/<slug> or tg://addlist?slug=<slug>
+ADDLIST = re.compile(r"(?:t\.me/addlist/|tg://addlist\?slug=)([\w-]+)")
+
 COMMANDS = [
     ("profile", "Показать или изменить профиль"),
     ("status", "Что происходит"),
-    ("login", "Войти в Telegram-аккаунт по QR-коду"),
-    ("logout", "Выйти из аккаунта"),
 ]
 
 HELP = """\
-Я смотрю каналы из папки «{folder}» и присылаю кастинги, которые могут тебе подойти: \
+Я смотрю каналы из твоей папки и присылаю кастинги, которые могут тебе подойти \
 по твоему профилю. Если сомневаюсь — тоже присылаю.
 
 /profile — показать профиль; /profile и текст — заменить его
 /status — что происходит
-/login — войти в Telegram-аккаунт (по QR-коду)
-/logout — выйти из аккаунта"""
+Ссылка на папку — смотреть эту папку"""
 
 PROFILE_HOWTO = """\
 Пришли /profile и дальше текст целиком, своими словами. Я учитываю только то, что \
@@ -80,12 +80,14 @@ PROFILE_HOWTO = """\
 внешность. Ищу кастинги в Москве и Подмосковье, в другие города не езжу. \
 Умею кататься на скейте, английский B2. Массовку не присылай."""
 
-QR_CAPTION = (
-    "Этот код нужно отсканировать твоим телефоном, поэтому покажи его на другом экране: "
-    "открой этот чат на втором устройстве (например, web.telegram.org на компьютере "
-    "или Telegram на телефоне родных). Потом на своём телефоне: Настройки → Устройства → "
-    "«Подключить устройство» и наведи камеру на код. Код меняется каждые полминуты, "
-    "картинка обновится сама."
+FOLDER_HOWTO = """\
+Пришли ссылку на папку с каналами кастингов. В Telegram: Настройки → Папки → \
+твоя папка → «Поделиться папкой» → «Создать ссылку». Ссылка выглядит так: \
+t.me/addlist/… Каналы, которые ты потом добавишь в папку, я подхвачу сам."""
+
+NOT_CONNECTED = (
+    "Я сейчас не подключён к Telegram, поэтому не вижу каналы. "
+    "Напиши тому, кто держит сервер."
 )
 
 # LLM errors that concern every post and won't go away on retry: key, balance, model name.
@@ -171,12 +173,9 @@ def _link(entity, msg_id: int) -> str | None:
     return None
 
 
-def _qr_png(url: str) -> io.BytesIO:
-    buf = io.BytesIO()
-    segno.make_qr(url, error="m").save(buf, kind="png", scale=10, border=4)
-    buf.seek(0)
-    buf.name = "qr.png"
-    return buf
+def _title(title) -> str:
+    # Folder titles are TextWithEntities in newer layers, plain str in older ones.
+    return getattr(title, "text", title) or ""
 
 
 def _per_post_error(e: BaseException) -> bool:
@@ -203,7 +202,9 @@ class App:
         self.store = Store(cfg.state_dir / "state.db")
         self.llm = Classifier(cfg)
         self.bot = TelegramClient(str(cfg.state_dir / "bot"), cfg.api_id, cfg.api_hash, **RECONNECT)
-        self.user = self._make_user()
+        self.user = TelegramClient(
+            str(cfg.state_dir / "user"), cfg.api_id, cfg.api_hash, **USER_DEVICE, **RECONNECT
+        )
         self.tg_sem = asyncio.Semaphore(TG_CONCURRENCY)
         self.llm_sem = asyncio.Semaphore(LLM_CONCURRENCY)
         self.wake = asyncio.Event()
@@ -216,15 +217,7 @@ class App:
         self.inflight: set[str] = set()
         # Failed attempts per post (peer, msg_id); a restart just allows a few more.
         self.attempts: dict[tuple[int, int], int] = {}
-        self.login_task: asyncio.Task | None = None
-        self.awaiting_password = False
         self.warned: set[str] = set()
-
-    def _make_user(self) -> TelegramClient:
-        return TelegramClient(
-            str(self.cfg.state_dir / "user"), self.cfg.api_id, self.cfg.api_hash,
-            **USER_DEVICE, **RECONNECT,
-        )
 
     @property
     def owner(self) -> int:
@@ -234,9 +227,12 @@ class App:
     def profile(self) -> str | None:
         return self.store.get("profile")
 
+    @property
+    def folder_id(self) -> int | None:
+        value = self.store.get("folder_id")
+        return int(value) if value else None
+
     async def authorized(self) -> bool:
-        # A fresh client (startup, after /logout) isn't connected yet, and
-        # is_user_authorized() can't ask Telegram without a connection.
         if not self.user.is_connected():
             await self.user.connect()
         return await self.user.is_user_authorized()
@@ -272,6 +268,8 @@ class App:
         )
         me = await self.bot.get_me()
         log.info("bot @%s up, owner %s", me.username, self.owner)
+        if not await self.authorized():
+            log.warning("no Telegram account logged in: run casting-filter-login")
 
         poller = asyncio.create_task(self.poll_loop())
         try:
@@ -279,47 +277,37 @@ class App:
         finally:
             poller.cancel()
 
-    # Bot: commands
+    # Bot: messages from the owner
 
     async def on_message(self, ev) -> None:
         if ev.sender_id != self.owner:
             log.info("message from %s, who is not the owner", ev.sender_id)
             return
         text = (ev.raw_text or "").strip()
-
-        if self.awaiting_password and not text.startswith("/"):
-            try:
-                await ev.delete()
-            except Exception:
-                log.warning("could not delete the password message")
-            await self.finish_password(text)
-            return
-
         m = re.match(r"^(/\w+)(?:@\w+)?\s*(.*)$", text, re.S)
         cmd, arg = (m.group(1).lower(), m.group(2).strip()) if m else ("", "")
-        handler = {
-            "/start": self.cmd_start,
-            "/profile": self.cmd_profile,
-            "/status": self.cmd_status,
-            "/login": self.cmd_login,
-            "/logout": self.cmd_logout,
-        }.get(cmd, self.cmd_help)
         try:
-            await handler(ev, arg)
+            if cmd == "/profile":
+                await self.cmd_profile(ev, arg)
+            elif cmd == "/status":
+                await self.cmd_status(ev)
+            elif not cmd and (link := ADDLIST.search(text)):
+                await self.cmd_folder(ev, link.group(1))
+            else:  # /start, anything else
+                await self.cmd_start(ev)
         except Exception:
-            log.exception("command %s failed", cmd)
+            log.exception("handling %r failed", text[:50])
             await ev.respond("Что-то сломалось, подробности в логе на сервере.")
 
-    async def cmd_help(self, ev, arg: str) -> None:
-        await ev.respond(HELP.format(folder=self.cfg.folder))
-
-    async def cmd_start(self, ev, arg: str) -> None:
+    async def cmd_start(self, ev) -> None:
         steps = []
         if not self.profile:
             steps.append("Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n" + PROFILE_HOWTO)
+        if self.folder_id is None:
+            steps.append(FOLDER_HOWTO)
         if not await self.authorized():
-            steps.append("Чтобы я видел твои каналы, мне нужно войти в твой Telegram-аккаунт: /login")
-        await ev.respond("\n\n".join(["Привет!", *steps, HELP.format(folder=self.cfg.folder)]))
+            steps.append(NOT_CONNECTED)
+        await ev.respond("\n\n".join(["Привет!", *steps, HELP]))
 
     async def cmd_profile(self, ev, arg: str) -> None:
         if not arg:
@@ -330,12 +318,14 @@ class App:
         self.wake.set()
         await ev.respond("Профиль сохранён. Новые посты буду проверять по нему.")
 
-    async def cmd_status(self, ev, arg: str) -> None:
+    async def cmd_status(self, ev) -> None:
         day = self.store.stats(int(time.time()) - 86400)
+        folder = self.store.get("folder_title")
         lines = [
-            "Аккаунт: подключён" if await self.authorized() else "Аккаунт: не подключён, нужен /login",
+            "Подключение к Telegram: есть" if await self.authorized() else NOT_CONNECTED,
             "Профиль: есть" if self.profile else "Профиль: пусто, нужен /profile",
-            f"Папка «{self.cfg.folder}»: каналов {len(self.channels)}",
+            f"Папка «{folder}»: каналов {len(self.channels)}" if self.folder_id is not None
+            else "Папка: не задана, пришли ссылку на неё",
         ]
         if self.last_poll:
             lines.append(f"Последняя проверка: {int(time.time() - self.last_poll) // 60} мин назад")
@@ -344,138 +334,52 @@ class App:
         )
         await ev.respond("\n".join(lines))
 
-    async def cmd_logout(self, ev, arg: str) -> None:
-        if self.login_task and not self.login_task.done():
-            self.login_task.cancel()
-        self.awaiting_password = False
-        if await self.drop_user_session(log_out=True):
-            await ev.respond("Вышел из аккаунта, сессия на сервере удалена. Войти снова: /login")
-        else:
-            await ev.respond(
-                "Сессию на сервере удалил, но Telegram не подтвердил выход. Проверь в Настройки → "
-                "Устройства и заверши сеанс «Casting filter» там, если он остался."
-            )
-
-    # Bot: login by QR code
-
-    async def cmd_login(self, ev, arg: str) -> None:
-        if await self.authorized():
-            await ev.respond("Я уже вошёл в аккаунт. Выйти: /logout")
+    async def cmd_folder(self, ev, slug: str) -> None:
+        """Join the shared folder behind the link (or find it, if it's this account's own)."""
+        if not await self.authorized():
+            await ev.respond(NOT_CONNECTED)
             return
-        if self.login_task and not self.login_task.done():
-            await ev.respond("Вход уже идёт, QR-код выше.")
-            return
-        self.awaiting_password = False
-        self.login_task = asyncio.create_task(self.qr_login(ev.chat_id))
-
-    async def qr_login(self, chat: int) -> None:
-        msg = None
         try:
-            # Clean session: an old, revoked one confuses the login.
-            await self.drop_user_session(log_out=False)
-            await self.user.connect()
-            qr = await self.user.qr_login()
-            deadline = time.monotonic() + QR_LOGIN_TIMEOUT
-            while True:
-                # Untested shortcut: official apps may open the login link
-                # directly on the same phone, with no second screen.
-                caption = (
-                    f"{html.escape(QR_CAPTION)}\n\nНет второго экрана? Попробуй нажать: "
-                    f'<a href="{html.escape(qr.url)}">войти</a>'
+            invite = await self.user(functions.chatlists.CheckChatlistInviteRequest(slug=slug))
+            if isinstance(invite, types.chatlists.ChatlistInviteAlready):
+                # Joined before, or it's this account's own folder.
+                folder_id, missing = invite.filter_id, invite.missing_peers
+            else:
+                folder_id, missing = None, invite.peers
+            updates = None
+            if missing:
+                peers = [await self.user.get_input_entity(p) for p in missing]
+                updates = await self.user(
+                    functions.chatlists.JoinChatlistInviteRequest(slug=slug, peers=peers)
                 )
-                if msg is None:
-                    msg = await self.bot.send_file(chat, _qr_png(qr.url), caption=caption, parse_mode="html")
-                else:
-                    await self.bot.edit_message(chat, msg, caption, file=_qr_png(qr.url), parse_mode="html")
-                try:
-                    await qr.wait()
-                    break
-                except asyncio.TimeoutError:
-                    if time.monotonic() > deadline:
-                        await self.bot.send_message(chat, "Код так и не отсканировали. Ещё раз: /login")
-                        return
-                    await qr.recreate()
-        except errors.SessionPasswordNeededError:
-            self.awaiting_password = True
-            await self.bot.send_message(
-                chat,
-                "На аккаунте включён облачный пароль. Пришли его следующим сообщением: "
-                "я сразу удалю сообщение и нигде пароль не сохраню.",
+                if folder_id is None:
+                    folder_id = next(
+                        (u.id for u in getattr(updates, "updates", []) if isinstance(u, types.UpdateDialogFilter)),
+                        None,
+                    )
+        except errors.FloodWaitError:
+            raise
+        except errors.RPCError as e:
+            log.warning("folder link %s: %r", slug, e)
+            await ev.respond(
+                "Не получилось открыть эту ссылку. Создай новую ссылку на папку и пришли ещё раз. "
+                f"(Ошибка Telegram: {e.message})"
             )
             return
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            log.exception("QR login failed")
-            await self.bot.send_message(chat, "Не получилось войти, подробности в логе на сервере. Ещё раз: /login")
+        if folder_id is None:
+            log.error("joined folder %s, but found no folder id in %r", slug, updates)
+            await ev.respond("Вступил в каналы папки, но саму папку не нашёл. Напиши тому, кто держит сервер.")
             return
-        finally:
-            if msg is not None:
-                try:
-                    await self.bot.delete_messages(chat, msg)
-                except Exception:
-                    pass
-        await self.after_login()
 
-    async def finish_password(self, password: str) -> None:
-        try:
-            await self.user.sign_in(password=password)
-        except errors.PasswordHashInvalidError:
-            await self.notify("Пароль не подошёл. Пришли ещё раз или начни заново: /login")
-            return
-        except Exception:
-            log.exception("2FA sign-in failed")
-            self.awaiting_password = False
-            await self.notify("Не получилось войти, подробности в логе на сервере. Ещё раз: /login")
-            return
-        self.awaiting_password = False
-        await self.after_login()
-
-    async def after_login(self) -> None:
-        me = await self.user.get_me()
-        if me.id != self.owner:
-            # Someone scanned the code with a different account.
-            log.warning("logged in as %s, but the owner is %s: logging out", me.id, self.owner)
-            await self.drop_user_session(log_out=True)
-            await self.notify("Вход выполнен с чужого аккаунта, я из него вышел. Войди своим: /login")
-            return
-        log.info("user session logged in")
-        self.warned.discard("auth")
-        self.channels_at = 0.0
-        start = (
-            "Смотрю новые посты." if self.store.get("caught_up")
-            else f"Начну с постов за последние {CATCHUP_HOURS} ч."
-        )
-        lines = [f"Готово, я вошёл как {me.first_name}. Смотрю папку «{self.cfg.folder}». {start}"]
-        if not self.profile:
-            lines.append("Осталось рассказать о себе, без этого я не знаю, что присылать: /profile")
-        lines.append("Отключить меня от аккаунта: /logout или «Устройства» в настройках Telegram.")
-        await self.notify("\n\n".join(lines))
-        self.wake.set()
-
-    async def drop_user_session(self, log_out: bool) -> bool:
-        """Forget the user session; with log_out, end it at Telegram too. False if that failed."""
-        ok = True
-        if log_out:
-            try:
-                if await self.authorized():
-                    # Returns False (doesn't raise) when Telegram refuses.
-                    ok = await self.user.log_out()
-            except Exception:
-                log.exception("log_out failed")
-                ok = False
-        try:
-            await self.user.disconnect()
-        except Exception:
-            pass
-        try:
-            self.user.session.delete()
-        except Exception:
-            pass
-        self.user = self._make_user()
+        self.store.set("folder_id", str(folder_id))
         self.channels = {}
-        self.channels_at = 0.0
-        return ok
+        await self.refresh_channels()
+        await ev.respond(
+            f"Готово, смотрю папку «{self.store.get('folder_title')}», каналов: {len(self.channels)}. "
+            "Если добавишь в неё новые каналы, я их подхвачу сам."
+            + ("" if self.profile else "\n\nОсталось рассказать о себе: /profile")
+        )
+        self.wake.set()
 
     # Reading the folder
 
@@ -488,11 +392,8 @@ class App:
                 await asyncio.sleep(e.seconds + 5)
             except errors.UnauthorizedError:
                 # Revoked under Devices, or the account is gone.
-                log.warning("user session is no longer valid")
-                await self.drop_user_session(log_out=False)
-                await self.warn_once(
-                    "auth", "Сессия в твоём Telegram-аккаунте больше не действует. Войти снова: /login"
-                )
+                log.error("the Telegram session is no longer valid: run casting-filter-login")
+                await self.warn_once("auth", NOT_CONNECTED)
             except Exception as e:
                 if _per_post_error(e):
                     log.exception("poll failed")
@@ -505,13 +406,13 @@ class App:
             self.wake.clear()
 
     async def poll_once(self) -> None:
-        # Before /profile there is nothing to do; /start says what's missing.
-        if not self.profile:
+        # Nothing to do before /profile and the folder link; /start says what's missing.
+        if not self.profile or self.folder_id is None:
             return
         if not await self.authorized():
-            # Not logged in yet, or the session was revoked while we were down.
-            await self.warn_once("auth", "Я не вошёл в твой Telegram-аккаунт, поэтому не вижу каналы. Войти: /login")
+            await self.warn_once("auth", NOT_CONNECTED)
             return
+        self.warned.discard("auth")
         if not self.channels or time.monotonic() - self.channels_at > CHANNELS_REFRESH:
             await self.refresh_channels()
 
@@ -555,28 +456,29 @@ class App:
                 "Напиши тому, кто держит сервер. Посты не потеряются: проверю их, когда всё заработает.",
             )
 
-    async def refresh_channels(self) -> None:
+    async def _folder(self):
         res = await self.user(functions.messages.GetDialogFiltersRequest())
         filters = getattr(res, "filters", res)
-        wanted = self.cfg.folder.strip().casefold()
-        titles, folder = [], None
-        for f in filters:
-            title = getattr(f, "title", None)
-            if title is None:  # the "All chats" pseudo-folder
-                continue
-            title = getattr(title, "text", title)  # newer layers: TextWithEntities
-            titles.append(title)
-            if title.strip().casefold() == wanted:
-                folder = f
+        return next((f for f in filters if getattr(f, "id", None) == self.folder_id), None)
+
+    async def refresh_channels(self) -> None:
+        folder = await self._folder()
         if folder is None:
             self.channels = {}
-            await self.warn_once(
-                "folder",
-                f"Не нашёл в Telegram папку «{self.cfg.folder}». "
-                f"Есть такие: {', '.join(titles) or 'никаких'}. Переименуй нужную папку в «{self.cfg.folder}».",
-            )
+            await self.warn_once("folder", "Я больше не вижу твою папку. Пришли ссылку на неё ещё раз.")
             return
         self.warned.discard("folder")
+        self.store.set("folder_title", _title(folder.title))
+
+        # Someone else's shared folder: join the channels added to it since.
+        if isinstance(folder, types.DialogFilterChatlist) and not folder.has_my_invites:
+            chatlist = types.InputChatlistDialogFilter(filter_id=folder.id)
+            updates = await self.user(functions.chatlists.GetChatlistUpdatesRequest(chatlist=chatlist))
+            if updates.missing_peers:
+                peers = [await self.user.get_input_entity(p) for p in updates.missing_peers]
+                await self.user(functions.chatlists.JoinChatlistUpdatesRequest(chatlist=chatlist, peers=peers))
+                log.info("joined %d channels added to the folder", len(peers))
+                folder = await self._folder() or folder
 
         channels: dict[int, object] = {}
         for peer in [*getattr(folder, "pinned_peers", []), *getattr(folder, "include_peers", [])]:
@@ -593,11 +495,7 @@ class App:
             channels[utils.get_peer_id(entity)] = entity
 
         if not channels:
-            await self.warn_once(
-                "empty",
-                f"В папке «{self.cfg.folder}» нет ни одного канала, который я могу читать. "
-                "Добавь каналы в папку по одному (галочка «Все каналы» не подходит).",
-            )
+            await self.warn_once("empty", "В твоей папке нет ни одного канала, который я могу читать.")
         else:
             self.warned.discard("empty")
 
@@ -735,18 +633,43 @@ class App:
         )
 
 
-async def main() -> None:
+async def login(cfg: Config) -> None:
+    """Interactive, on the server: log in the account the bot reads channels with."""
+    cfg.state_dir.mkdir(parents=True, exist_ok=True)
+    client = TelegramClient(str(cfg.state_dir / "user"), cfg.api_id, cfg.api_hash, **USER_DEVICE)
+    await client.connect()
+    if await client.is_user_authorized():
+        me = await client.get_me()
+        answer = input(f"Already logged in as {me.first_name} (id {me.id}). Log out and use another account? [y/N] ")
+        if answer.strip().lower() != "y":
+            await client.disconnect()
+            return
+        await client.log_out()
+        client = TelegramClient(str(cfg.state_dir / "user"), cfg.api_id, cfg.api_hash, **USER_DEVICE)
+    # The code comes as a Telegram message to that account (or SMS). Never
+    # forward it through Telegram: Telegram then blocks the login.
+    await client.start(
+        phone=lambda: input("Phone number of the account to read channels with: "),
+        code_callback=lambda: input("Login code: "),
+        password=lambda: getpass.getpass("Cloud password (2FA): "),
+    )
+    me = await client.get_me()
+    print(f"Logged in as {me.first_name} (id {me.id}).")
+    await client.disconnect()
+
+
+def run() -> None:
     logging.basicConfig(
         level=os.environ.get("LOG_LEVEL", "INFO").upper(),
         format="%(levelname)s %(name)s: %(message)s",
     )
     for noisy in ("telethon", "httpx", "httpx2"):  # openai 3.x logs through httpx2
         logging.getLogger(noisy).setLevel(logging.WARNING)
-    await App(Config.from_env()).start()
-
-
-def run() -> None:
-    asyncio.run(main())
+    cfg = Config.from_env()
+    if sys.argv[1:] == ["login"]:
+        asyncio.run(login(cfg))
+    else:
+        asyncio.run(App(cfg).start())
 
 
 if __name__ == "__main__":
