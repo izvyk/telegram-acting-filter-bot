@@ -17,24 +17,38 @@ KEEP = 30 * 86400  # s
 class Store:
     def __init__(self, path: Path):
         self.db = sqlite3.connect(path)
+        # A commit per post: WAL without an fsync each time. A power cut may
+        # lose the last seconds (a casting is then sent twice), never more.
+        self.db.execute("pragma journal_mode = wal")
+        self.db.execute("pragma synchronous = normal")
         self.db.executescript(SCHEMA)
         self.db.commit()
+
+    def close(self) -> None:
+        self.db.close()
 
     def _write(self, sql: str, args=()) -> None:
         self.db.execute(sql, args)
         self.db.commit()
 
-    # Settings: the profile and the first-run flag
+    # Settings: the profile, the folder, the first-run flag, trouble state
 
     def get(self, key: str) -> str | None:
         row = self.db.execute("select v from kv where k = ?", (key,)).fetchone()
         return row[0] if row else None
 
     def set(self, key: str, value: str) -> None:
+        if self.get(key) == value:  # the folder title, every 10 minutes
+            return
         self._write(
             "insert into kv (k, v) values (?, ?) on conflict (k) do update set v = excluded.v",
             (key, value),
         )
+
+    def delete(self, key: str) -> None:
+        if self.get(key) is None:  # called every poll: no write for nothing
+            return
+        self._write("delete from kv where k = ?", (key,))
 
     # Read cursors
 
