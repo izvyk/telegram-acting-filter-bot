@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "casting-filter"
 version = "0.1.0"
-description = "Reads casting calls from a Telegram folder and forwards the matching ones via a bot"
+description = "Reads casting calls from Telegram chats and forwards the matching ones via a bot"
 requires-python = ">=3.11"
 dependencies = ["telethon", "openai"]
 

@@ -1,14 +1,30 @@
-"""SQLite state: the profile, per-channel read cursors, dedup keys and verdict counts."""
+"""SQLite state: the profile, the watched chats, per-chat read cursors, dedup keys and verdict counts."""
 
 import sqlite3
 import time
 from pathlib import Path
 
+# chat.num is what the owner sees in /list and types in /remove: autoincrement,
+# so a number is never given to another chat, even after a removal.
+# invite: join requests sent and not yet accepted. k is "+<hash>" for an
+# invite link, "@<username>" for a public chat (then peer is known).
 SCHEMA = """
 create table if not exists kv (k text primary key, v text not null);
 create table if not exists cursor (peer integer primary key, last_id integer not null);
 create table if not exists seen (k text primary key, ts integer not null);
 create table if not exists verdict (ts integer not null, verdict text not null);
+create table if not exists chat (
+    num integer primary key autoincrement,
+    peer integer not null unique,
+    title text not null,
+    added_at integer not null
+);
+create table if not exists invite (
+    k text primary key,
+    title text not null,
+    peer integer,
+    sent_at integer not null
+);
 """
 
 KEEP = 30 * 86400  # s
@@ -31,14 +47,14 @@ class Store:
         self.db.execute(sql, args)
         self.db.commit()
 
-    # Settings: the profile, the folder, the first-run flag, trouble state
+    # Settings: the profile, the first-run flag, trouble state
 
     def get(self, key: str) -> str | None:
         row = self.db.execute("select v from kv where k = ?", (key,)).fetchone()
         return row[0] if row else None
 
     def set(self, key: str, value: str) -> None:
-        if self.get(key) == value:  # the folder title, every 10 minutes
+        if self.get(key) == value:  # called every poll: no write for nothing
             return
         self._write(
             "insert into kv (k, v) values (?, ?) on conflict (k) do update set v = excluded.v",
@@ -49,6 +65,74 @@ class Store:
         if self.get(key) is None:  # called every poll: no write for nothing
             return
         self._write("delete from kv where k = ?", (key,))
+
+    # The watched chats
+
+    def chats(self) -> list[tuple[int, int, str]]:
+        """(num, peer, title) of every watched chat, in the order they were added."""
+        return self.db.execute("select num, peer, title from chat order by num").fetchall()
+
+    def chat(self, num: int) -> tuple[int, str] | None:
+        """(peer, title) of the chat with this number."""
+        return self.db.execute("select peer, title from chat where num = ?", (num,)).fetchone()
+
+    def add_chat(self, peer: int, title: str) -> tuple[int, bool]:
+        """The chat's number, and whether it was added just now (else it was there)."""
+        row = self.db.execute("select num from chat where peer = ?", (peer,)).fetchone()
+        if row:
+            return row[0], False
+        cur = self.db.execute(
+            "insert into chat (peer, title, added_at) values (?, ?, ?)", (peer, title, int(time.time()))
+        )
+        self.db.commit()
+        return cur.lastrowid, True
+
+    def rename_chat(self, peer: int, title: str) -> None:
+        # Every refresh: a write only when the title really changed.
+        row = self.db.execute("select title from chat where peer = ?", (peer,)).fetchone()
+        if row and row[0] != title:
+            self._write("update chat set title = ? where peer = ?", (title, peer))
+
+    def move_chat(self, old: int, new: int) -> None:
+        """A small group became a supergroup: same number, the new peer.
+
+        Message ids start anew in a supergroup, whose history begins at the
+        upgrade: it is read from its start, so what was posted before the
+        upgrade was noticed isn't lost. If the supergroup is in the list
+        already, the old entry just goes."""
+        with self.db:
+            if self.db.execute("select 1 from chat where peer = ?", (new,)).fetchone():
+                self.db.execute("delete from chat where peer = ?", (old,))
+            else:
+                self.db.execute("update chat set peer = ? where peer = ?", (new, old))
+            self.db.execute("delete from cursor where peer = ?", (old,))
+            self.db.execute("insert or ignore into cursor (peer, last_id) values (?, 0)", (new,))
+
+    def remove_chat(self, num: int) -> None:
+        with self.db:
+            row = self.db.execute("select peer from chat where num = ?", (num,)).fetchone()
+            if row:
+                self.db.execute("delete from chat where num = ?", (num,))
+                # Added again later, it starts from new posts.
+                self.db.execute("delete from cursor where peer = ?", row)
+
+    # Join requests waiting for an admin
+
+    def invites(self) -> list[tuple[str, str, int | None, int]]:
+        """(key, title, peer, sent_at), oldest first."""
+        return self.db.execute("select k, title, peer, sent_at from invite order by sent_at").fetchall()
+
+    def add_invite(self, key: str, title: str, peer: int | None) -> None:
+        # Sent again: the week of waiting starts anew.
+        self._write(
+            "insert into invite (k, title, peer, sent_at) values (?, ?, ?, ?) "
+            "on conflict (k) do update set title = excluded.title, peer = excluded.peer, "
+            "sent_at = excluded.sent_at",
+            (key, title, peer, int(time.time())),
+        )
+
+    def remove_invite(self, key: str) -> None:
+        self._write("delete from invite where k = ?", (key,))
 
     # Read cursors
 
@@ -63,12 +147,11 @@ class Store:
             (peer, last_id),
         )
 
-    def forget_channels(self, keep: set[int]) -> None:
-        """Drop the cursors of channels that are no longer in the folder."""
-        for (peer,) in self.db.execute("select peer from cursor").fetchall():
-            if peer not in keep:
-                self.db.execute("delete from cursor where peer = ?", (peer,))
-        self.db.commit()
+    def forget_cursors(self) -> None:
+        """Drop the cursors of chats no longer in the list (a poll that was
+        running during /remove may have written one back)."""
+        self.db.execute("delete from cursor where peer not in (select peer from chat)")
+        self.db.commit()  # even if nothing went: else the transaction stays open
 
     # Reposts
 

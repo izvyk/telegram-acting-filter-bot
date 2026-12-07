@@ -1,5 +1,5 @@
 {
-  description = "Casting filter: matching casting calls from a Telegram folder, delivered by a bot";
+  description = "Casting filter: matching casting calls from Telegram chats, delivered by a bot";
 
   inputs.nixpkgs.url = "github:nixos/nixpkgs/nixos-26.11";
 

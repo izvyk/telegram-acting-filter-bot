@@ -1,10 +1,10 @@
 """Two Telegram clients in one process.
 
-- `user`: a Telegram account logged in on the server (`casting-filter login`).
-  Ideally a separate reader account that joins the actor's shared folder; it
-  can also be the actor's own account, then the folder is simply his.
-- `bot`: the actor's bot. Talks only to him: his profile, the link to his
-  folder, and the castings that may fit.
+- `user`: the bot's own Telegram account, logged in on the server
+  (`casting-filter login`). It reads the chats in the bot's list; it may be
+  in other chats too, those are left alone.
+- `bot`: the actor's bot. Talks only to him: his profile, the list of chats
+  (links to add, /list, /remove), and the castings that may fit.
 
 Leaning towards sending: a missed casting is worse than an extra message.
 """
@@ -43,8 +43,9 @@ RECONNECT = {"connection_retries": None, "retry_delay": 5, "raise_last_call_erro
 SESSION_SAVE_INTERVAL = 3600  # s; see QuietSession
 
 POLL_INTERVAL = 300  # s
-CATCHUP_HOURS = 24  # on the very first run only
-CHANNELS_REFRESH = 600  # s between re-reads of the folder
+CATCHUP_HOURS = 24  # a chat added to the list is read from this far back
+CHANNELS_REFRESH = 600  # s between re-reads of the chats and the join requests
+INVITE_WAIT = 7 * 86400  # s; a join request not accepted by then is given up
 FETCH_LIMIT = 200  # messages per channel per poll
 MAX_AGE = 3 * 86400  # s; older posts are skipped (e.g. after the server was off)
 MIN_TEXT = 15  # chars; shorter posts without photos are chatter ("+", "спасибо")
@@ -71,21 +72,43 @@ TROUBLE_WARN = 1800
 # waits forever for an unreachable DC; one model request takes up to ~9 min.
 STUCK = 900
 
-# A shared folder link: https://t.me/addlist/<slug> or tg://addlist?slug=<slug>
-ADDLIST = re.compile(r"(?:t\.me/addlist/|tg://addlist\?slug=)([\w-]+)")
+# Links to chats, in the owner's messages. Each alternative names its kind:
+# folder (t.me/addlist/<slug>), invite (t.me/+<hash>), private (a post in a
+# closed chat: t.me/c/<id>/<msg>), name (a public chat or a post in it).
+# Not part of a longer host ("about.me/x"); any case ("T.me" from a phone).
+_TME = r"(?<![\w.-])(?:https?://)?(?:www\.)?(?:t|telegram)\.(?:me|dog)/"
+# t.me paths that are not usernames.
+_SERVICE = (r"(?:share|addstickers|addemoji|addtheme|boost|proxy|socks|login|setlanguage"
+            r"|iv|bg|invoice|confirmphone|giftcode|nft|contact|addlist|joinchat)\b")
+LINK = re.compile(
+    rf"{_TME}addlist/(?P<folder>[\w-]+)|tg://addlist\?slug=(?P<folder_>[\w-]+)"
+    rf"|{_TME}(?:\+|joinchat/)(?P<invite>[\w-]+)|tg://join\?invite=(?P<invite_>[\w-]+)"
+    rf"|{_TME}c/(?P<private>\d+)(?:/\d+)*|tg://privatepost\?channel=(?P<private_>\d+)"
+    rf"|{_TME}(?:s/)?(?!{_SERVICE})(?P<name>[a-z]\w{{3,31}})\b(?:/\d+)*"
+    r"|tg://resolve\?domain=(?P<name_>\w+)"
+    r"|(?<![\w.-])(?:https?://)?(?P<name__>[a-z][\w-]{3,31})\.t\.me\b"
+    r"|(?<![\w@./])@(?P<name___>[a-z]\w{3,31})",
+    re.IGNORECASE,
+)
 
 COMMANDS = [
     ("profile", "Показать или изменить профиль"),
+    ("list", "Какие чаты я смотрю"),
+    ("add", "Добавить чат, где я уже есть, по названию"),
+    ("remove", "Перестать смотреть чат и выйти из него"),
     ("status", "Что происходит"),
 ]
 
 HELP = """\
-Я смотрю каналы из твоей папки и присылаю кастинги, которые могут тебе подойти \
+Я смотрю чаты из своего списка и присылаю кастинги, которые могут тебе подойти \
 по твоему профилю. Если сомневаюсь — тоже присылаю.
 
 /profile — показать профиль; /profile и текст — заменить его
+/list — какие чаты я смотрю
+/remove и номера из /list — перестать смотреть чаты и выйти из них
+/add и название — добавить чат, где я уже есть
 /status — что происходит
-Ссылка на папку — смотреть эту папку"""
+Ссылка на чат, пост или папку — смотреть эти чаты"""
 
 PROFILE_HOWTO = """\
 Пришли /profile и дальше текст целиком, своими словами. Я учитываю только то, что \
@@ -99,13 +122,22 @@ PROFILE_HOWTO = """\
 внешность. Ищу кастинги в Москве и Подмосковье, в другие города не езжу. \
 Умею кататься на скейте, английский B2. Массовку не присылай."""
 
-FOLDER_HOWTO = """\
-Пришли ссылку на папку с каналами кастингов. В Telegram: Настройки → Папки → \
-твоя папка → «Поделиться папкой» → «Создать ссылку». Ссылка выглядит так: \
-t.me/addlist/… Каналы, которые ты потом добавишь в папку, я подхвачу сам."""
+# {account}: the reader account. The owner adds it to closed chats, not the bot.
+ADD_HOWTO = """\
+Чтобы я смотрел чат, пришли ссылку на него или на любой пост из него (на посте: \
+«Копировать ссылку»). Можно несколько ссылок в одном сообщении.
+Чаты я читаю своим аккаунтом {account}: в закрытые чаты добавляют его, а не этого бота.
+• Закрытый чат: пришли приглашение (t.me/+…) или добавь в чат мой аккаунт и пришли \
+ссылку на пост оттуда. Если в чат пускают по заявке, я сам скажу, когда меня примут.
+• Маленькая группа: у неё нет ссылок на посты. Добавь в неё мой аккаунт и напиши \
+/add и название группы.
+• Много чатов сразу: сложи их в папку (Настройки → Папки), «Поделиться папкой» → \
+«Создать ссылку» и пришли ссылку. Чаты из неё я добавлю, а папку у себя удалю. \
+Потом в неё можно сложить следующие чаты: создай на неё новую ссылку (в старой \
+новые чаты надо отметить) и пришли."""
 
 NOT_CONNECTED = (
-    "Я сейчас не подключён к Telegram, поэтому не вижу каналы. "
+    "Я сейчас не подключён к Telegram, поэтому не вижу чаты. "
     "Напиши тому, кто держит сервер."
 )
 
@@ -119,11 +151,6 @@ LLM_DOWN = (
 )
 TROUBLE_PART = "Что-то сломалось: часть постов я сейчас не проверяю. Напиши тому, кто держит сервер."
 TROUBLE_ALL = "Что-то сломалось: я сейчас вообще не проверяю посты. Напиши тому, кто держит сервер."
-FOLDER_GONE = "Я больше не вижу твою папку. Пришли ссылку на неё ещё раз."
-FOLDER_EMPTY = (
-    "В твоей папке нет ни одного канала, который я могу читать. "
-    "Добавь в неё каналы или пришли ссылку на другую папку."
-)
 NOT_LOST = f"Посты не потеряются, если всё заработает в течение {MAX_AGE // 86400} дней."
 RECOVERED = "Всё снова работает. Отложенные посты проверяю."
 UNBLOCKED = (
@@ -249,19 +276,89 @@ def _photo_size(photo) -> str | None:
 
 
 def _link(entity, msg_id: int) -> str | None:
-    name = getattr(entity, "username", None)
-    if not name:
-        name = next((u.username for u in getattr(entity, "usernames", None) or [] if u.active), None)
-    if name:
+    if name := _username(entity):
         return f"https://t.me/{name}/{msg_id}"
     if isinstance(entity, types.Channel):
         return f"https://t.me/c/{entity.id}/{msg_id}"  # works for members
     return None
 
 
-def _title(title) -> str:
-    # Folder titles are TextWithEntities in newer layers, plain str in older ones.
-    return getattr(title, "text", title) or ""
+def _username(entity) -> str | None:
+    name = getattr(entity, "username", None)
+    if not name:
+        name = next((u.username for u in getattr(entity, "usernames", None) or [] if u.active), None)
+    return name
+
+
+def _readable(entity) -> bool:
+    """A group or channel the account is in (not left, kicked or upgraded)."""
+    if isinstance(entity, types.Channel):
+        return not entity.left
+    if isinstance(entity, types.Chat):
+        return not (entity.left or entity.deactivated or entity.migrated_to)
+    return False
+
+
+def _chat_line(num: int, title: str) -> str:
+    return f"№ {num} «{title}»"
+
+
+def _chat_lines(chats: list[tuple[int, str]], limit: int = 20) -> str:
+    lines = [_chat_line(n, t) for n, t in chats[:limit]]
+    if len(chats) > limit:
+        lines.append(f"и ещё {len(chats) - limit}")
+    return "\n".join(lines)
+
+
+def _minutes(seconds: int) -> str:
+    return f"{max(1, round(seconds / 60))} мин"
+
+
+@dataclass
+class _Added:
+    """What the links in one message came to, for the reply."""
+
+    new: list[tuple[int, str]] = field(default_factory=list)
+    # In the list, but the account was out of the chat: rejoined.
+    back: list[tuple[int, str]] = field(default_factory=list)
+    already: list[tuple[int, str]] = field(default_factory=list)
+    requested: list[str] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    folder_left: bool = False
+    stopped: str = ""
+    # The account's chats, read once for all the links of the message.
+    dialogs: dict[int, object] | None = None
+
+    def report(self) -> str:
+        parts = []
+        if self.new:
+            parts.append("Добавил, смотрю:\n" + _chat_lines(self.new))
+        if self.back:
+            parts.append("Снова смотрю:\n" + _chat_lines(self.back))
+        if self.already:
+            parts.append("Уже смотрю:\n" + _chat_lines(self.already))
+        if self.folder_left:
+            parts.append("Папку у себя удалил, в чатах остался. В неё можно сложить следующие "
+                         "чаты, создать новую ссылку (в старой новые чаты надо отметить) и прислать.")
+        if self.requested:
+            parts.append("Отправил заявку, жду, когда примут (сам скажу):\n"
+                         + "\n".join(f"«{t}»" for t in self.requested))
+        if self.problems:
+            parts.append("Не получилось:\n" + "\n".join(self.problems))
+        if self.stopped:
+            parts.append(self.stopped)
+        return "\n\n".join(parts) or "В сообщении не нашёл ссылок на чаты."
+
+
+def _chunks(text: str, size: int = 4000) -> list[str]:
+    """A text cut at line ends into messages that fit Telegram's 4096 characters."""
+    out: list[str] = []
+    for line in text.split("\n"):
+        if out and len(out[-1]) + 1 + len(line) <= size:
+            out[-1] += "\n" + line
+        elif line:  # a new message doesn't start with an empty line
+            out.append(line[:size])
+    return out
 
 
 def _describe(e: BaseException | None) -> str:
@@ -280,27 +377,27 @@ def _ago(seconds: float) -> str:
     return f"{minutes // 1440} дн"
 
 
-# A channel that some poll could not check: its title, whether it could
-# not be read at all (else a post in it is held), and the error.
-Failed = dict[int, tuple[str, bool, BaseException]]
+# A chat that some poll could not check: its title, its number in the list,
+# whether it could not be read at all (else a post in it is held), the error.
+Failed = dict[int, tuple[str, int, bool, BaseException]]
 MAX_LISTED = 10
 
 
 def _channel_lines(failed: Failed) -> str:
     lines = [
-        f"«{title}»: " + (
-            "не получается его читать. Если канал больше не нужен, убери его из папки."
+        f"{_chat_line(num, title)}: " + (
+            f"не получается его читать. Если чат больше не нужен: /remove {num}"
             if unread else "в нём есть пост, который не получается проверить."
         )
-        for title, unread, _ in list(failed.values())[:MAX_LISTED]
+        for title, num, unread, _ in list(failed.values())[:MAX_LISTED]
     ]
     if len(failed) > MAX_LISTED:
-        lines.append(f"И ещё каналов: {len(failed) - MAX_LISTED}.")
+        lines.append(f"И ещё чатов: {len(failed) - MAX_LISTED}.")
     return "\n".join(lines)
 
 
 def _channel_details(failed: Failed) -> str:
-    return "; ".join(f"{peer}: {_describe(e)}" for peer, (_, _, e) in list(failed.items())[:MAX_LISTED])
+    return "; ".join(f"{peer}: {_describe(e)}" for peer, (*_, e) in list(failed.items())[:MAX_LISTED])
 
 
 class ModelSkipped(Exception):
@@ -348,14 +445,21 @@ class App:
         self.llm_sem = asyncio.Semaphore(LLM_CONCURRENCY)
         self.wake = asyncio.Event()
 
-        # The folder as last read.
+        # The chats of the list the account can read, as last refreshed, and
+        # their numbers in the list.
         self.channels: dict[int, object] = {}
+        self.nums: dict[int, int] = {}
         self.channels_at = 0.0
-        self.folder_missing = False
-        # Joining the channels added to the folder failed at the last refresh.
-        self.folder_error: Exception | None = None
-        # Channels in the folder that can't be read (closed, deleted).
-        self.unreadable = 0
+        # Chats of the list the account is no longer in: peer -> (num, title).
+        self.gone: dict[int, tuple[int, str]] = {}
+        # The owner's commands that change the list and the refresh that
+        # rebuilds it from the account's chats: one at a time, or a chat
+        # joined during the refresh would count as one the account left.
+        self.list_lock = asyncio.Lock()
+        # Join requests aren't checked before this (monotonic): a flood wait.
+        self.invites_paused_until = 0.0
+        # How the owner finds the reader account (see account()).
+        self.account_name: str | None = None
 
         # The last poll that read every channel.
         self.last_ok_poll: float | None = None
@@ -423,11 +527,6 @@ class App:
     @property
     def profile(self) -> str | None:
         return self.store.get("profile")
-
-    @property
-    def folder_id(self) -> int | None:
-        value = self.store.get("folder_id")
-        return int(value) if value else None
 
     def progress(self) -> None:
         # Monotonic: a clock step (NTP after boot) must not look like a hang.
@@ -536,7 +635,7 @@ class App:
         TROUBLE_WARN. If the message can't be sent, the next call tries again.
 
         channels: the ones that failed, named so that he can act (one that
-        can't be read may just be removed from the folder). Each is named
+        can't be read may just be removed from the list). Each is named
         once; one that starts failing later is told on its own once it has
         failed poll after poll for TROUBLE_WARN.
         """
@@ -559,7 +658,7 @@ class App:
                 named = sum(t.startswith("channel:") for t in told)
                 key = f"trouble:{start}:{headline}:{named}"
                 text = (
-                    "Ещё не проверяю посты из каналов:\n" + _channel_lines(fresh)
+                    "Ещё не проверяю посты из чатов:\n" + _channel_lines(fresh)
                     + f"\n\nДля того, кто держит сервер: {_channel_details(fresh)}"
                 )
             else:
@@ -568,7 +667,7 @@ class App:
                 key = f"trouble:{start}:{headline}"
                 text = (
                     headline + (f" {NOT_LOST}" if not_lost else "")
-                    + (f"\n\nКаналы:\n{_channel_lines(fresh)}" if fresh else "")
+                    + (f"\n\nЧаты:\n{_channel_lines(fresh)}" if fresh else "")
                     + "\n\nДля того, кто держит сервер: "
                     + (_channel_details(fresh) if fresh else detail)
                 )
@@ -599,52 +698,26 @@ class App:
             self.store.delete("trouble_since")
             self.store.delete("trouble_told")
 
-    async def tell_folder_state(self) -> None:
-        """Problems with some channels of the folder. They don't keep the
-        other channels from being read, so they're told on their own."""
-        if self.folder_error is None:
-            since = self.store.get("folder_error_since")
-            if since is not None:
-                # Told also if the message went out late or is on its way.
-                told = self._went_out(f"folder_error:{since}") or self.store.get("told_folder_error")
-                if told and not await self.tell(
-                    f"folder_fixed:{since}", "Каналы, которые добавили в папку, подключил: их тоже смотрю."
-                ):
-                    return
-                self.store.delete("folder_error_since")
-                self.store.delete("told_folder_error")
-        else:
-            # A failed join may be a hiccup that the next refresh gets over:
-            # told only once it has lasted TROUBLE_WARN.
-            since = self.store.get("folder_error_since")
-            if since is not None and self._went_out(f"folder_fixed:{since}"):
-                # "Fixed" is on its way, late: this is a new failure.
-                self.store.delete("folder_error_since")
-                self.store.delete("told_folder_error")
-                since = None
-            if since is None:
-                since = str(time.time())
-                self.store.set("folder_error_since", since)
-            if (not self.store.get("told_folder_error")
-                    and time.time() - float(since) >= TROUBLE_WARN
-                    and await self.tell(
-                        f"folder_error:{since}",
-                        "Не получилось подключить каналы, которые добавили в папку: их я пока не смотрю, "
-                        "а посты, которые выйдут в них до подключения, не увижу. "
-                        "Напиши тому, кто держит сервер.\n\n"
-                        f"Для него: {_describe(self.folder_error)}",
-                    )):
-                self.store.set("told_folder_error", "1")
-        told = int(self.store.get("told_unreadable") or 0)
-        if self.unreadable > told:
-            if await self.tell(
-                f"unreadable:{self.unreadable}",
-                f"Каналов в папке, которые я не могу читать (закрыты или удалены): {self.unreadable}. "
-                "Остальные смотрю.",
-            ):
-                self.store.set("told_unreadable", str(self.unreadable))
-        elif self.unreadable < told:
-            self.store.set("told_unreadable", str(self.unreadable))
+    async def tell_gone(self) -> None:
+        """Chats of the list the account is no longer in. The other chats are
+        read all the same, so these are told on their own, each chat once."""
+        if not self.channels_at:
+            return  # not refreshed since the start: self.gone isn't known
+        told = set((self.store.get("told_gone") or "").split())
+        fresh = {p: c for p, c in self.gone.items() if str(p) not in told}
+        if fresh:
+            nums = " ".join(str(n) for n, _ in fresh.values())
+            text = (
+                "Меня больше нет в этих чатах (выгнали, или чат удалён), посты из них я не вижу:\n"
+                + _chat_lines(list(fresh.values()), MAX_LISTED)
+                + f"\n\nЕсли они больше не нужны: /remove {nums}\n"
+                "Если меня вернут в чат, я снова начну его смотреть сам."
+            )
+            if await self.tell("gone:" + ",".join(sorted(map(str, fresh))), text):
+                told.update(map(str, fresh))
+        # A chat back in reach, or removed, is told anew if it goes again.
+        told &= set(map(str, self.gone))
+        self.store.set("told_gone", " ".join(sorted(told)))
 
     async def tell_skipped_old(self) -> None:
         self.store.set("skipped_old", str(self.skipped_old))  # no write if unchanged
@@ -785,16 +858,34 @@ class App:
         if ev.sender_id != self.owner:
             log.info("message from %s, who is not the owner", ev.sender_id)
             return
+        # catch_up replays the messages since the bot's session was last
+        # saved (hourly): after a crash, a link and a /remove of the same
+        # chat would replay as a rejoin. Marked before it is handled: a crash
+        # in the middle costs that one command, not a second run of it.
+        # Message ids count per bot: another BOT_TOKEN starts anew.
+        mark = f"last_command:{self.cfg.bot_token.split(':')[0]}"
+        if ev.id <= int(self.store.get(mark) or 0):
+            log.info("message %s handled before, skipped", ev.id)
+            return
+        self.store.set(mark, str(ev.id))
         text = (ev.raw_text or "").strip()
         m = re.match(r"^(/\w+)(?:@\w+)?\s*(.*)$", text, re.S)
         cmd, arg = (m.group(1).lower(), m.group(2).strip()) if m else ("", "")
+        # Links hidden behind words count too (a forwarded list of chats).
+        urls = " ".join(e.url for e in ev.message.entities or [] if isinstance(e, types.MessageEntityTextUrl))
         try:
             if cmd == "/profile":
                 await self.cmd_profile(ev, arg)
             elif cmd == "/status":
                 await self.cmd_status(ev)
-            elif not cmd and (link := ADDLIST.search(text)):
-                await self.cmd_folder(ev, link.group(1))
+            elif cmd == "/list":
+                await self.cmd_list(ev)
+            elif cmd == "/remove":
+                await self.cmd_remove(ev, arg)
+            elif cmd == "/add" and not LINK.search(f"{arg} {urls}"):
+                await self.cmd_add(ev, arg)
+            elif cmd in ("", "/add") and LINK.search(f"{text} {urls}"):
+                await self.cmd_links(ev, f"{text} {urls}")
             else:  # /start, anything else
                 await self.cmd_start(ev)
         except Exception as e:
@@ -805,17 +896,34 @@ class App:
                 parse_mode=None,
             )
 
+    async def account(self) -> str:
+        """The reader account, as the owner can find it: he adds it to closed chats, not the bot."""
+        if self.account_name is None:
+            try:
+                me = await asyncio.wait_for(self.user.get_me(), AUTH_CHECK_TIMEOUT)
+                name = " ".join(filter(None, [me.first_name, me.last_name]))
+                if me.username:
+                    self.account_name = f"@{me.username}" + (f" ({name})" if name else "")
+                elif name:
+                    self.account_name = f"«{name}»"
+            except Exception as e:
+                log.warning("reading the reader account's name: %r", e)
+        return self.account_name or "(какой именно, знает тот, кто держит сервер)"
+
+    async def add_howto(self) -> str:
+        return ADD_HOWTO.format(account=await self.account())
+
     async def cmd_start(self, ev) -> None:
         steps = []
         if not self.profile:
             steps.append("Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n" + PROFILE_HOWTO)
-        if self.folder_id is None:
-            steps.append(FOLDER_HOWTO)
+        if not self.store.chats():
+            steps.append(await self.add_howto())
         if await self.authorized_now() is False:
             steps.append(NOT_CONNECTED)
         elif self.store.get("trouble_since") is not None:
             steps.append("Сейчас что-то не так. Подробности: /status")
-        await ev.respond("\n\n".join(["Привет!", *steps, HELP]))
+        await ev.respond("\n\n".join(["Привет!", *steps, HELP]), parse_mode=None)
 
     async def cmd_profile(self, ev, arg: str) -> None:
         if not arg:
@@ -831,30 +939,32 @@ class App:
     async def cmd_status(self, ev) -> None:
         """Only what is known to be true right now."""
         day = self.store.stats(int(time.time()) - 86400)
-        configured = bool(self.profile) and self.folder_id is not None
+        chats = self.store.chats()
+        configured = bool(self.profile) and bool(chats)
         connected = await self.authorized_now()
         lines = [
             {True: "Подключение к Telegram: есть",
              False: NOT_CONNECTED,
              None: "Подключение к Telegram: сейчас не отвечает"}[connected],
-            "Профиль: есть" if self.profile else "Профиль: пусто, нужен /profile",
         ]
-        if self.folder_id is None:
-            lines.append("Папка: не задана, пришли ссылку на неё")
-        elif self.folder_missing:
-            lines.append("Папка: не вижу её, пришли ссылку ещё раз")
-        elif self.channels_at:
+        if connected:
+            lines.append(f"Читаю чаты аккаунтом {await self.account()}")
+        lines.append("Профиль: есть" if self.profile else "Профиль: пусто, нужен /profile")
+        if not chats:
+            lines.append("Чатов в списке нет, пришли ссылку на чат")
+        else:
+            gone = [n for n, p, _ in chats if p in self.gone]
             lines.append(
-                f"Папка «{self.store.get('folder_title')}»: смотрю каналов {len(self.channels)}"
-                + (f", не могу читать {self.unreadable}" if self.unreadable else "")
+                f"Чатов в списке: {len(chats)}"
+                + (f", меня больше нет в {len(gone)} из них: /list" if gone else "")
             )
-        if self.folder_error is not None:
-            lines.append("Новые каналы папки подключить не получилось, их я пока не смотрю")
-        # A poll counts only if it read every channel.
-        if self.last_ok_poll:
-            lines.append(f"Все каналы проверены {_ago(time.time() - self.last_ok_poll)} назад")
+        if invites := self.store.invites():
+            lines.append(f"Жду, когда примут в чаты: {len(invites)}")
+        # A poll counts only if it read every chat.
+        if self.last_ok_poll and self.channels:
+            lines.append(f"Все чаты, где я есть, проверены {_ago(time.time() - self.last_ok_poll)} назад")
         elif configured:
-            lines.append("После запуска ещё ни разу не удалось проверить все каналы")
+            lines.append("После запуска ещё ни разу не удалось проверить все чаты")
         if (since := self.store.get("trouble_since")) is not None:
             lines.append(
                 f"Что-то не так уже {_ago(time.time() - float(since))}: не все посты проверяются"
@@ -862,8 +972,8 @@ class App:
             )
             if self.failed_channels:
                 names = [
-                    f"«{title}» ({'не читается' if unread else 'пост не проверяется'})"
-                    for title, unread, _ in list(self.failed_channels.values())[:MAX_LISTED]
+                    f"{_chat_line(num, title)} ({'не читается' if unread else 'пост не проверяется'})"
+                    for title, num, unread, _ in list(self.failed_channels.values())[:MAX_LISTED]
                 ]
                 more = len(self.failed_channels) - MAX_LISTED
                 lines.append("Не проверяю: " + ", ".join(names) + (f" и ещё {more}" if more > 0 else ""))
@@ -872,61 +982,347 @@ class App:
         )
         await ev.respond("\n".join(lines), parse_mode=None)
 
-    async def cmd_folder(self, ev, slug: str) -> None:
-        """Join the shared folder behind the link (or find it, if it's this account's own)."""
+    async def cmd_list(self, ev) -> None:
+        chats = self.store.chats()
+        invites = self.store.invites()
+        if not chats and not invites:
+            await ev.respond("Список пуст.\n\n" + await self.add_howto(), parse_mode=None)
+            return
+        lines = [f"Смотрю чатов: {len(chats)}"] if chats else ["Список пуст."]
+        for num, peer, title in chats:
+            name = _username(self.channels.get(peer))
+            lines.append(
+                f"{num}. {title}" + (f" (@{name})" if name else "")
+                + (" — меня в нём больше нет" if peer in self.gone else "")
+            )
+        if invites:
+            lines += ["", "Жду, когда примут:"]
+            now = time.time()
+            lines += [f"• «{title}», заявка {_ago(now - sent)} назад" for _, title, _, sent in invites]
+        if chats:
+            lines += ["", f"Убрать чат: /remove и номер, например /remove {chats[-1][0]}"]
+        for chunk in _chunks("\n".join(lines)):
+            await ev.respond(chunk, parse_mode=None, link_preview=False)
+
+    async def cmd_remove(self, ev, arg: str) -> None:
+        # Numbers only: in a pasted /list line ("39. Кастинги 18+") every
+        # number would be a chat to leave, and leaving a closed one can't be undone.
+        found = re.findall(r"\d+", arg)
+        if not found or not re.fullmatch(r"[\d\s,;]+", arg):
+            await ev.respond("Напиши только номера из /list, например: /remove 39 41")
+            return
+        # A number too long for SQLite is in no list.
+        nums = list(dict.fromkeys(int(n) for n in found if len(n) <= 9))
+        too_long = [n for n in found if len(n) > 9]
+        if not await self._connected(ev):
+            return
+        async with self.list_lock:
+            parts = await self._remove(nums, too_long)
+        for chunk in _chunks("\n\n".join(parts)):
+            await ev.respond(chunk, parse_mode=None)
+
+    async def _remove(self, nums: list[int], unknown: list[str]) -> list[str]:
+        dialogs: dict[int, object] | None = None
+        left, removed, failed = [], [], []
+        for num in nums:
+            self.progress()
+            row = self.store.chat(num)
+            if row is None:
+                unknown.append(str(num))
+                continue
+            peer, title = row
+            entity = self.channels.get(peer)
+            if entity is None and peer not in self.gone:
+                # Added after the last refresh.
+                if dialogs is None:
+                    dialogs = await self.dialogs()
+                entity = dialogs.get(peer)
+            was_in = entity is not None and _readable(entity)
+            if was_in:
+                try:
+                    await self.user.delete_dialog(entity)
+                except (errors.UserNotParticipantError, errors.ChannelPrivateError,
+                        errors.PeerIdInvalidError, errors.ChatIdInvalidError):
+                    was_in = False  # out already
+                except errors.FloodWaitError as e:
+                    failed.append(f"{_chat_line(num, title)}: Telegram просит подождать {_minutes(e.seconds)}")
+                    continue
+                except Exception as e:
+                    log.warning("leaving %s: %r", peer, e)
+                    failed.append(f"{_chat_line(num, title)}: не вышел ({_describe(e)})")
+                    continue
+            self.store.remove_chat(num)
+            self._forget(peer)
+            (left if was_in else removed).append((num, title))
+        parts = []
+        if left:
+            parts.append("Убрал из списка и вышел:\n" + _chat_lines(left, len(left)))
+        if removed:
+            parts.append("Убрал из списка (меня там уже не было):\n" + _chat_lines(removed, len(removed)))
+        if failed:
+            parts.append("Не получилось, чат остался в списке:\n" + "\n".join(failed))
+        if unknown:
+            parts.append("Таких номеров в списке нет: " + ", ".join(unknown) + ". Список: /list")
+        return parts
+
+    async def cmd_add(self, ev, arg: str) -> None:
+        """A chat the account is already in, by its name: small groups have no
+        links to their posts."""
+        if not arg:
+            await ev.respond(
+                "Напиши /add и название чата, в котором я уже есть, например: /add Кастинги СПб\n\n"
+                + await self.add_howto(),
+                parse_mode=None,
+            )
+            return
+        if not await self._connected(ev):
+            return
+        async with self.list_lock:
+            query = arg.casefold()
+            found = [
+                e for e in (await self.dialogs()).values()
+                if _readable(e) and query in (e.title or "").casefold()
+            ]
+            exact = [e for e in found if e.title.casefold() == query]
+            if len(exact) == 1:
+                found = exact
+            if len(found) == 1:
+                r = _Added()
+                self._note(found[0], r)
+        if not found:
+            await ev.respond(
+                "Не нашёл чата с таким названием среди тех, где я есть. Добавь туда мой аккаунт "
+                f"{await self.account()} или пришли приглашение в чат.", parse_mode=None,
+            )
+        elif len(found) > 1:
+            names = "\n".join(f"«{e.title}»" for e in found[:MAX_LISTED])
+            more = f"\nи ещё {len(found) - MAX_LISTED}" if len(found) > MAX_LISTED else ""
+            await ev.respond(f"Нашёл несколько:\n{names}{more}\n\nНапиши название точнее.", parse_mode=None)
+        else:
+            if r.new or r.back:
+                self.wake.set()  # its cursor starts now, not at the next poll
+            await ev.respond(r.report(), parse_mode=None)
+
+    async def cmd_links(self, ev, text: str) -> None:
+        """Every chat the links in the message lead to: joined if needed, added to the list."""
+        if not await self._connected(ev):
+            return
+        links: dict[tuple[str, str], str] = {}  # (kind, value) -> the link as written
+        for m in LINK.finditer(text):
+            kind, value = next((k, v) for k, v in m.groupdict().items() if v)
+            kind = kind.rstrip("_")
+            if kind == "name":
+                value = value.lower()  # usernames ignore case
+            links.setdefault((kind, value), m.group(0))
+        r = _Added()
+        items = list(links.items())
+        async with self.list_lock:
+            for i, ((kind, value), shown) in enumerate(items):
+                self.progress()
+                try:
+                    if kind == "folder":
+                        await self._add_folder(value, shown, r)
+                    elif kind == "invite":
+                        await self._add_invite(value, shown, r)
+                    elif kind == "private":
+                        await self._add_private(value, shown, r)
+                    else:
+                        await self._add_public(value, shown, r)
+                except errors.FloodWaitError as e:
+                    r.stopped = (f"Telegram попросил подождать {_minutes(e.seconds)}. Не успел: "
+                                 + ", ".join(s for _, s in items[i:]) + ". Пришли их ещё раз потом.")
+                    break
+                except errors.ChannelsTooMuchError:
+                    r.stopped = ("Я уже в 500 чатах: больше аккаунту без Telegram Premium нельзя. Не добавил: "
+                                 + ", ".join(s for _, s in items[i:]) + ". Можно убрать ненужные: /list")
+                    break
+                except Exception as e:
+                    # The links before it are done: say so, not "nothing done".
+                    log.warning("link %s: %r", shown, e)
+                    r.problems.append(f"{shown}: не получилось ({_describe(e)})")
+        if r.new or r.back:
+            self.wake.set()  # their cursors start now, not at the next poll
+        for chunk in _chunks(r.report()):
+            await ev.respond(chunk, parse_mode=None, link_preview=False)
+
+    async def _connected(self, ev) -> bool:
         connected = await self.authorized_now()
         if connected is not True:
             await ev.respond(
                 NOT_CONNECTED if connected is False
-                else "Сейчас нет связи с Telegram. Пришли ссылку ещё раз чуть позже."
+                else "Сейчас нет связи с Telegram. Попробуй ещё раз чуть позже."
             )
-            return
+        return connected is True
+
+    def _add(self, entity) -> tuple[int, str]:
+        """Add a chat the account is in to the list: its number, and "new",
+        "back" (it was there, but the account was out of it) or "already"."""
+        peer = utils.get_peer_id(entity)
+        num, new = self.store.add_chat(peer, entity.title)
+        if new:
+            log.info("added %s (%s) as %d", entity.title, peer, num)
+        status = "new" if new else "back" if peer in self.gone else "already"
+        if status != "already":
+            self.last_ok_poll = None  # not all of them read yet
+        self.channels[peer] = entity
+        self.nums[peer] = num
+        self.gone.pop(peer, None)
+        return num, status
+
+    def _note(self, entity, r: "_Added") -> None:
+        num, status = self._add(entity)
+        getattr(r, status).append((num, entity.title))
+
+    def _forget(self, peer: int) -> None:
+        """A chat removed from the list."""
+        for d in (self.channels, self.nums, self.gone, self.failed_channels, self.fail_since):
+            d.pop(peer, None)
+
+    async def _add_folder(self, slug: str, shown: str, r: "_Added") -> None:
+        """All the chats of a shared folder; the folder itself is then
+        dropped on this side (the chats stay), so the next one can come."""
         try:
             invite = await self.user(functions.chatlists.CheckChatlistInviteRequest(slug=slug))
-            if isinstance(invite, types.chatlists.ChatlistInviteAlready):
-                # Joined before, or it's this account's own folder.
-                folder_id, missing = invite.filter_id, invite.missing_peers
-            else:
-                folder_id, missing = None, invite.peers
-            updates = None
-            if missing:
-                peers = [await self.user.get_input_entity(p) for p in missing]
-                updates = await self.user(
-                    functions.chatlists.JoinChatlistInviteRequest(slug=slug, peers=peers)
-                )
-                if folder_id is None:
-                    folder_id = next(
-                        (u.id for u in getattr(updates, "updates", []) if isinstance(u, types.UpdateDialogFilter)),
-                        None,
-                    )
         except errors.FloodWaitError:
             raise
         except errors.RPCError as e:
             log.warning("folder link %s: %r", slug, e)
-            await ev.respond(
-                "Не получилось открыть эту ссылку. Создай новую ссылку на папку и пришли ещё раз. "
-                f"(Ошибка Telegram: {e.message})"
-            )
+            r.problems.append(f"{shown}: папка не открывается. Создай новую ссылку на неё и пришли ещё раз. "
+                              f"({_describe(e)})")
             return
-        if folder_id is None:
-            log.error("joined folder %s, but found no folder id in %r", slug, updates)
-            await ev.respond("Вступил в каналы папки, но саму папку не нашёл. Напиши тому, кто держит сервер.")
-            return
+        if isinstance(invite, types.chatlists.ChatlistInviteAlready):
+            folder_id, missing = invite.filter_id, invite.missing_peers
+            peers = [*invite.already_peers, *invite.missing_peers]
+        else:
+            folder_id, missing, peers = None, invite.peers, invite.peers
+        chats = {utils.get_peer_id(c): c for c in invite.chats}
+        if missing:
+            # From the check's own result: the session cache may not have them.
+            inputs = []
+            for p in missing:
+                c = chats.get(utils.get_peer_id(p))
+                inputs.append(utils.get_input_peer(c) if c else await self.user.get_input_entity(p))
+            updates = await self.user(functions.chatlists.JoinChatlistInviteRequest(slug=slug, peers=inputs))
+            for u in getattr(updates, "updates", []):
+                if folder_id is None and isinstance(u, types.UpdateDialogFilter):
+                    folder_id = u.id
+            chats.update((utils.get_peer_id(c), c) for c in getattr(updates, "chats", []))
+            r.dialogs = None  # the account's chats have changed
+        unseen = []
+        for p in peers:
+            peer = utils.get_peer_id(p)
+            entity = chats.get(peer)
+            if entity is None or not _readable(entity):
+                # The reply may not have carried it as joined: the account's own list knows.
+                if r.dialogs is None:
+                    r.dialogs = await self.dialogs()
+                if _readable(e := r.dialogs.get(peer)):
+                    entity = e
+                else:
+                    unseen.append(getattr(entity, "title", None) or str(peer))
+                    continue
+            self._note(entity, r)
+        if unseen:
+            r.problems.append(f"{shown}: эти чаты папки я у себя не вижу, их не добавил: "
+                              + ", ".join(f"«{t}»" for t in unseen))
+        if folder_id is not None and await self._leave_folder(folder_id):
+            r.folder_left = True
 
-        self.store.set("folder_id", str(folder_id))
-        self.channels = {}
-        await self.refresh_channels()
-        if self.folder_missing:
-            await ev.respond("Вступил в каналы папки, но саму папку не вижу. Напиши тому, кто держит сервер.")
-            return
-        await ev.respond(
-            f"Готово, смотрю папку «{self.store.get('folder_title')}», каналов: {len(self.channels)}. "
-            "Если добавишь в неё новые каналы, я их подхвачу сам."
-            + ("" if self.profile else "\n\nОсталось рассказать о себе: /profile")
-        )
-        self.wake.set()
+    async def _leave_folder(self, folder_id: int) -> bool:
+        """Drop a joined folder from the account, staying in its chats. Only
+        one joined from someone else's link: the account's own stay."""
+        try:
+            folder = await self._folder(folder_id)
+            if not isinstance(folder, types.DialogFilterChatlist) or folder.has_my_invites:
+                return False
+            await self.user(functions.chatlists.LeaveChatlistRequest(
+                chatlist=types.InputChatlistDialogFilter(filter_id=folder_id), peers=[]))
+        except errors.FloodWaitError:
+            raise
+        except Exception as e:
+            # Only a folder slot taken (a few per account): not worth failing for.
+            log.warning("could not leave folder %s: %r", folder_id, e)
+            return False
+        return True
 
-    # Reading the folder
+    async def _add_invite(self, hash_: str, shown: str, r: "_Added") -> None:
+        try:
+            invite = await self.user(functions.messages.CheckChatInviteRequest(hash=hash_))
+        except (errors.InviteHashExpiredError, errors.InviteHashInvalidError):
+            r.problems.append(f"{shown}: приглашение не работает (истекло или его отозвали)")
+            return
+        if isinstance(invite, types.ChatInviteAlready) and _readable(invite.chat):
+            entity = invite.chat
+        else:
+            title = getattr(invite, "title", None) or getattr(getattr(invite, "chat", None), "title", "?")
+            try:
+                updates = await self.user(functions.messages.ImportChatInviteRequest(hash=hash_))
+            except errors.InviteRequestSentError:
+                self.store.add_invite(f"+{hash_}", title, None)
+                r.requested.append(title)
+                return
+            except errors.UserAlreadyParticipantError:
+                invite = await self.user(functions.messages.CheckChatInviteRequest(hash=hash_))
+                updates = None
+            except (errors.InviteHashExpiredError, errors.InviteHashInvalidError):
+                r.problems.append(f"{shown}: приглашение не работает (истекло или его отозвали)")
+                return
+            except errors.ChannelPrivateError:
+                r.problems.append(f"{shown}: в этот чат меня не пускают")
+                return
+            r.dialogs = None  # the account's chats have changed
+            chats = getattr(updates, "chats", None) or [getattr(invite, "chat", None)]
+            entity = next((c for c in chats if c is not None and _readable(c)), None)
+            if entity is None:
+                log.warning("joined %s, but no chat in %r", shown, updates)
+                r.problems.append(f"{shown}: вступил, но чат не вижу. Пришли ссылку ещё раз чуть позже.")
+                return
+        self._note(entity, r)
+
+    async def _add_private(self, chat_id: str, shown: str, r: "_Added") -> None:
+        """A post in a closed chat: only the account's own chats can be found by its id."""
+        peer = utils.get_peer_id(types.PeerChannel(int(chat_id)))
+        if r.dialogs is None:
+            r.dialogs = await self.dialogs()
+        entity = r.dialogs.get(peer)
+        if entity is None or not _readable(entity):
+            r.problems.append(f"{shown}: меня нет в этом чате. Добавь туда мой аккаунт "
+                              f"{await self.account()} или пришли приглашение.")
+            return
+        self._note(entity, r)
+
+    async def _add_public(self, name: str, shown: str, r: "_Added") -> None:
+        try:
+            entity = await self.user.get_entity(name)
+        except (errors.UsernameNotOccupiedError, errors.UsernameInvalidError, ValueError):
+            r.problems.append(f"{shown}: такого чата нет")
+            return
+        if not isinstance(entity, (types.Channel, types.Chat)):
+            r.problems.append(f"{shown}: это не чат, а человек или бот")
+            return
+        peer = utils.get_peer_id(entity)
+        if peer in self.channels:
+            self._note(self.channels[peer], r)
+            return
+        # Not in the list, or in it but the account is out of it: join.
+        # Joining a chat the account is in already does no harm, and the
+        # cached entity may not know it has joined.
+        try:
+            updates = await self.user(functions.channels.JoinChannelRequest(entity))
+        except errors.InviteRequestSentError:
+            self.store.add_invite(f"@{name.lower()}", entity.title, peer)
+            r.requested.append(entity.title)
+            return
+        except errors.UserAlreadyParticipantError:
+            updates = None
+        except errors.ChannelPrivateError:
+            r.problems.append(f"{shown}: в этот чат меня не пускают")
+            return
+        r.dialogs = None  # the account's chats have changed
+        fresh = next((c for c in getattr(updates, "chats", []) if utils.get_peer_id(c) == peer), None)
+        self._note(fresh or entity, r)
+
+    # Reading the chats
 
     async def poll_loop(self) -> None:
         while True:
@@ -981,8 +1377,11 @@ class App:
             self.wake.clear()
 
     async def poll_once(self) -> None:
-        # Nothing to do before /profile and the folder link; /start says what's missing.
-        if not self.profile or self.folder_id is None:
+        # Nothing to do before the first chat; /start says what's missing.
+        if not (self.channels or self.store.chats() or self.store.invites()):
+            # Nothing to read: no trouble either (he may have removed the
+            # last chat that failed).
+            await self.poll_ok()
             return
         started = self.poll_started or time.time()  # set by poll_loop
         self.poll_llm_ok = self.poll_llm_fail = self.poll_read_ok = 0
@@ -1010,8 +1409,8 @@ class App:
         self.progress()
 
         problems: list[BaseException] = []
-        if not self.channels or time.monotonic() - self.channels_at > CHANNELS_REFRESH:
-            self.stage = "reading the folder"
+        if not self.channels_at or time.monotonic() - self.channels_at > CHANNELS_REFRESH:
+            self.stage = "reading the list of chats"
             try:
                 await self.refresh_channels()
             except (errors.FloodWaitError, errors.UnauthorizedError):
@@ -1019,19 +1418,20 @@ class App:
             except Exception as e:
                 if not self.channels:
                     raise
-                # The channels known from before are still worth reading.
-                log.warning("folder refresh failed: %r", e)
+                # The chats known from before are still worth reading.
+                log.warning("refreshing the chats failed: %r", e)
                 problems.append(e)
             self.progress()
-        if self.folder_missing:
-            await self.poll_failed(FOLDER_GONE, f"folder {self.folder_id} not found",
-                                   urgent=True, since=started, not_lost=False)
+        await self.tell_gone()
+        if not self.profile:
+            # The list is kept up (join requests, chats left) without it, but
+            # posts can't be checked yet; /start says what's missing.
             return
         if not self.channels:
-            await self.poll_failed(FOLDER_EMPTY, f"no readable channel in folder {self.folder_id}",
-                                   urgent=True, since=started, not_lost=False)
+            # An empty list, or only chats the account is no longer in: he
+            # was told (tell_gone), and /status says so. Nothing is failing.
+            await self.poll_ok()
             return
-        await self.tell_folder_state()
 
         self.stage = "reading the channels"
         items = list(self.channels.items())
@@ -1043,10 +1443,12 @@ class App:
         for (peer, entity), result in zip(items, results):
             if isinstance(result, (errors.FloodWaitError, errors.UnauthorizedError)):
                 raise result
+            if peer not in self.nums:
+                continue  # removed during the poll (the account left it)
             if isinstance(result, BaseException):
                 problems.append(result)
                 title = getattr(entity, "title", None) or str(peer)
-                failed[peer] = (title, peer not in self.poll_read, result)
+                failed[peer] = (title, self.nums.get(peer, 0), peer not in self.poll_read, result)
                 if _per_post_error(result):
                     log.error("channel %s (%s): %r", peer, getattr(entity, "title", "?"), result)
                 else:
@@ -1061,9 +1463,6 @@ class App:
 
         if not problems:
             self.llm_fatal_polls = 0
-            if not self.store.get("caught_up"):
-                # The first catch-up is done; channels added later start from now.
-                self.store.set("caught_up", "1")
             if LLM_DOWN in self._told() and self.llm_last_ok is False:
                 # He was told the model is down, and its last answer was a
                 # failure (the held posts may just have aged out): no "all
@@ -1097,82 +1496,126 @@ class App:
             else:
                 await self.poll_failed(TROUBLE_PART, _describe(problems[0]), since=started, channels=failed)
 
-    async def _folder(self):
+    async def _folder(self, folder_id: int):
         res = await self.user(functions.messages.GetDialogFiltersRequest())
         filters = getattr(res, "filters", res)
-        return next((f for f in filters if getattr(f, "id", None) == self.folder_id), None)
+        return next((f for f in filters if getattr(f, "id", None) == folder_id), None)
+
+    async def dialogs(self) -> dict[int, object]:
+        """The groups and channels the account is in, archived ones too, by peer id."""
+        out: dict[int, object] = {}
+        async for d in self.user.iter_dialogs():
+            self.progress()  # hundreds of chats take a few requests
+            if not isinstance(d.entity, types.User):
+                out[utils.get_peer_id(d.entity)] = d.entity
+        return out
 
     async def refresh_channels(self) -> None:
-        folder = await self._folder()
-        if folder is None:
-            self.folder_missing = True
-            self.channels = {}
-            return
-        self.folder_missing = False
-        self.store.set("folder_title", _title(folder.title))
+        # An owner's command may hold the list for minutes (dozens of links,
+        # Telethon sleeping out short flood waits): a wait, not a hang, for
+        # the watchdog.
+        while self.list_lock.locked():
+            self.progress()
+            await asyncio.sleep(1)
+        async with self.list_lock:
+            dialogs = await self._rebuild()
+        await self.check_invites(dialogs)
 
-        # Someone else's shared folder: join the channels added to it since.
-        # If that fails (flood wait, channel limit), keep reading the channels
-        # already joined rather than none; tell_folder_state reports it.
-        # folder_error changes only here, once the join has run either way.
-        if isinstance(folder, types.DialogFilterChatlist) and not folder.has_my_invites:
-            chatlist = types.InputChatlistDialogFilter(filter_id=folder.id)
-            try:
-                updates = await self.user(functions.chatlists.GetChatlistUpdatesRequest(chatlist=chatlist))
-                if updates.missing_peers:
-                    peers = [await self.user.get_input_entity(p) for p in updates.missing_peers]
-                    await self.user(functions.chatlists.JoinChatlistUpdatesRequest(chatlist=chatlist, peers=peers))
-                    log.info("joined %d channels added to the folder", len(peers))
-                    folder = await self._folder() or folder
-                self.folder_error = None
-            except errors.UnauthorizedError:
-                raise
-            except Exception as e:
-                log.warning("could not join the channels added to the folder: %r", e)
-                self.folder_error = e
-        else:
-            self.folder_error = None
-
+    async def _rebuild(self) -> dict[int, object]:
+        """The chats of the list as the account's chats show them now."""
+        dialogs = await self.dialogs()
         channels: dict[int, object] = {}
-        unreadable = 0
-        for peer in [*getattr(folder, "pinned_peers", []), *getattr(folder, "include_peers", [])]:
-            if isinstance(peer, types.InputPeerUser):  # people and bots
+        nums: dict[int, int] = {}
+        gone: dict[int, tuple[int, str]] = {}
+        for num, peer, title in self.store.chats():
+            entity = dialogs.get(peer)
+            if isinstance(entity, types.Chat) and entity.migrated_to:
+                # A small group that became a supergroup: the same chat, a new peer.
+                new = utils.get_peer_id(types.PeerChannel(entity.migrated_to.channel_id))
+                if (upgraded := dialogs.get(new)) is not None:
+                    log.info("%s (%s) is now the supergroup %s", title, peer, new)
+                    self.store.move_chat(peer, new)
+                    num = self.store.add_chat(new, upgraded.title)[0]
+                    peer, entity = new, upgraded
+            nums[peer] = num
+            if entity is None or not _readable(entity):
+                # Left, kicked, deleted. The cursor stays: if the account is
+                # let back in, the chat is read on from where it was.
+                gone[peer] = (num, title)
                 continue
-            self.progress()  # a big folder takes a while; it isn't stuck
-            try:
-                entity = await self.user.get_entity(peer)
-            except (errors.ChannelPrivateError, errors.ChannelInvalidError) as e:
-                # Gone for good (banned, deleted, left). Anything else, like a
-                # dropped connection, aborts the refresh: dropping a channel
-                # by mistake would reset its cursor.
-                log.warning("can't read %s: %r", peer, e)
-                unreadable += 1
-                continue
-            channels[utils.get_peer_id(entity)] = entity
-        self.unreadable = unreadable
+            self.store.rename_chat(peer, entity.title)
+            channels[peer] = entity
 
         added = set(channels) - set(self.channels)
-        if added:
-            log.info("folder: %d chats, new: %s", len(channels),
+        if added and self.channels_at:
+            log.info("chats: %d, new: %s", len(channels),
                      ", ".join(getattr(channels[p], "title", str(p)) for p in added))
-        # A channel taken out of the folder loses its cursor, so if it comes
-        # back later it starts from new posts, like any added channel.
-        self.store.forget_channels(set(channels))
-        self.channels = channels
+        self.store.forget_cursors()
+        self.channels, self.nums, self.gone = channels, nums, gone
         self.channels_at = time.monotonic()
+        return dialogs
+
+    async def check_invites(self, dialogs: dict[int, object]) -> None:
+        """Join requests: added once accepted, given up after INVITE_WAIT.
+        Telegram doesn't tell a declined request from a waiting one. A
+        failing check never holds up the poll: it is tried at the next refresh."""
+        now = time.time()
+        for key, title, peer, sent_at in self.store.invites():
+            self.progress()
+            entity, broken = None, False
+            if peer is not None:  # a public chat
+                if _readable(e := dialogs.get(peer)):
+                    entity = e
+            elif time.monotonic() >= self.invites_paused_until:
+                try:
+                    invite = await self.user(functions.messages.CheckChatInviteRequest(hash=key[1:]))
+                    if isinstance(invite, types.ChatInviteAlready) and _readable(invite.chat):
+                        entity = invite.chat
+                except (errors.InviteHashExpiredError, errors.InviteHashInvalidError):
+                    broken = True
+                except errors.FloodWaitError as e:
+                    log.warning("checking join requests: flood wait %s s", e.seconds)
+                    self.invites_paused_until = time.monotonic() + e.seconds
+                except errors.UnauthorizedError:
+                    raise
+                except Exception as e:
+                    log.warning("checking the join request to %s: %r", title, e)
+            if broken:
+                # The link may have been revoked after he was let in: then
+                # the chat is among the account's own, by its title (listed
+                # already, if he sent a link to a post from it meanwhile).
+                same = [e for e in dialogs.values() if _readable(e) and e.title == title]
+                if len(same) == 1:
+                    entity = same[0]
+            if entity is not None:
+                dialogs[utils.get_peer_id(entity)] = entity
+                async with self.list_lock:
+                    num, _ = self._add(entity)
+                self.wake.set()
+                text = f"Меня приняли в «{entity.title}», смотрю (№ {num})."
+            elif broken:
+                text = (
+                    f"Приглашение в «{title}» больше не работает, и в самом чате я себя не нашёл. "
+                    "Если меня всё же приняли, пришли ссылку на пост оттуда или /add и название."
+                )
+            elif now - sent_at >= INVITE_WAIT:
+                text = (
+                    f"В «{title}» меня за {INVITE_WAIT // 86400} дней не приняли, больше не жду. "
+                    "Если примут позже, пришли ссылку на пост оттуда или /add и название."
+                )
+            else:
+                continue
+            # Kept until he is told: an accepted chat is in the list already
+            # and is just told again.
+            if await self.tell(f"invite:{key}", text):
+                self.store.remove_invite(key)
 
     async def poll_channel(self, peer: int, entity) -> None:
         last = self.store.last_id(peer)
         async with self.tg_sem:
-            if last is None and self.store.get("caught_up"):
-                # Added to the folder later: its old posts are not news.
-                latest = await self.user.get_messages(entity, limit=1)
-                self.store.set_last_id(peer, latest[0].id if latest else 0)
-                self.poll_read_ok += 1
-                self.poll_read.add(peer)
-                return
             if last is None:
-                # Very first run: show what was posted in the last hours.
+                # Just added: what was posted in the last hours is still news.
+                # A chat added again was seen before: its posts are skipped as seen.
                 since = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=CATCHUP_HOURS)
                 msgs = [m async for m in self.user.iter_messages(
                     entity, offset_date=since, reverse=True, limit=FETCH_LIMIT)]

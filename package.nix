@@ -23,7 +23,7 @@ python3Packages.buildPythonApplication {
   pythonImportsCheck = [ "casting_filter.app" ];
 
   meta = {
-    description = "Forwards matching casting calls from a Telegram folder via a bot";
+    description = "Forwards matching casting calls from Telegram chats via a bot";
     mainProgram = "casting-filter";
   };
 }
