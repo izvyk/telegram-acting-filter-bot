@@ -65,6 +65,9 @@ SAME_WINDOW = 3 * 86400  # s
 SAME_RECENT = 10
 SAME_TEXT = 700  # chars of a sent post kept to compare with
 SAME_MIN_TEXT = 40  # chars; shorter posts (a photo, "актуально") aren't compared
+# A bot may delete its messages only this long after sending: an older one
+# can't be replaced by a better copy, so both stay.
+REPLACE_MAX = 47 * 3600  # s
 MAX_REASON = 500  # chars of the model's reason; a message may have 4096
 AUTH_CHECK_TIMEOUT = 15  # s; /start and /status don't wait longer
 NOTIFY_TIMEOUT = 60  # s; a message to the owner that takes longer counts as not sent
@@ -568,6 +571,9 @@ class App:
         # One hit at a time per person: two copies of a casting from two chats
         # at once must not both pass the same-casting check.
         self.hit_locks: dict[int, asyncio.Lock] = {}
+        # A better copy on its way (by its send key) and the message it replaces:
+        # kept across a notify timeout, so the old one still goes once it's out.
+        self.replacing: dict[str, int] = {}
         # Verdicts of posts whose delivery failed, per (peer, msg_id, person):
         # not asked of the model again.
         self.verdicts: dict[tuple[int, int, int], object] = {}
@@ -1993,6 +1999,7 @@ class App:
                             raise
                     self.poll_llm_ok += 1
                     self.llm_last_ok = True
+                    self.progress()  # the same-casting check before sending is a model call too
                     self.store.add_verdict(v.verdict, self._stat_id(uid))
                     log.info("%s/%s for %s: %s (%s)", getattr(post.entity, "title", post.peer),
                              post.msg_ids[0], uid, v.verdict, v.reason)
@@ -2018,7 +2025,7 @@ class App:
                     break
             finally:
                 self.inflight.difference_update(keys)
-                # One model call per profile: the watchdog's budget is per call.
+                # Model calls per profile: the watchdog's budget is per call.
                 self.progress()
         if error is not None:
             raise error
@@ -2060,34 +2067,39 @@ class App:
         are better: then it replaces that message. If the model can't tell,
         it is sent: a repeat is better than a miss."""
         async with self.hit_locks.setdefault(uid, asyncio.Lock()):
-            replaces = None
             key = self._post_key("hit", post, uid)
+            replaces = self.replacing.get(key)
             if key not in self.sending and len(post.text) >= SAME_MIN_TEXT:
                 recent = self.store.recent_hits(uid, int(time.time()) - SAME_WINDOW, SAME_RECENT)
                 if recent:
                     try:
                         async with self.llm_sem:
-                            same, better = await self.llm.same_as(post.text[:SAME_TEXT], [t for _, t in recent])
+                            same, better = await self.llm.same_as(post.text[:SAME_TEXT], [t for *_, t in recent])
                     except Exception as e:
                         log.warning("same-casting check for %s/%s failed, sending: %r",
                                     post.peer, post.msg_ids[0], e)
                         same, better = None, False
+                    self.progress()  # a model call may take minutes: not a hang
                     if same is not None:
                         if not better:
                             log.info("%s/%s for %s: same as message %s sent before, not sent",
                                      post.peer, post.msg_ids[0], uid, recent[same][0])
                             return
-                        replaces = recent[same][0]
-                        log.info("%s/%s for %s: better than message %s sent before, replacing it",
-                                 post.peer, post.msg_ids[0], uid, replaces)
+                        old_id, old_ts, _ = recent[same]
+                        if time.time() - old_ts < REPLACE_MAX:
+                            replaces = self.replacing[key] = old_id
+                        log.info("%s/%s for %s: better than message %s sent before, %s",
+                                 post.peer, post.msg_ids[0], uid, old_id,
+                                 "replacing it" if replaces else "too old to delete, sending both")
             text = self._message(post, "✅ Подходит" if verdict == "yes" else "🤔 Возможно подходит", reason)
             sent = await self.notify(key, text, to=uid, parse_mode="html", link_preview=False)
             if sent is not None and len(post.text) >= SAME_MIN_TEXT:
                 self.store.add_hit(uid, sent.id, post.text[:SAME_TEXT])
             if replaces is not None:
+                self.replacing.pop(key, None)
                 self.store.remove_hit(uid, replaces)
                 try:
-                    await self.bot.delete_messages(uid, [replaces])
+                    await asyncio.wait_for(self.bot.delete_messages(uid, [replaces]), NOTIFY_TIMEOUT)
                 except Exception as e:
                     log.warning("deleting the replaced message %s for %s: %r", replaces, uid, e)
 

@@ -206,10 +206,10 @@ class Store:
 
     # Castings sent lately
 
-    def recent_hits(self, uid: int, since: int, limit: int) -> list[tuple[int, str]]:
-        """(msg_id, text) of what was sent to uid since then, newest first."""
+    def recent_hits(self, uid: int, since: int, limit: int) -> list[tuple[int, int, str]]:
+        """(msg_id, ts, text) of what was sent to uid since then, newest first."""
         return self.db.execute(
-            "select msg_id, text from hit where uid = ? and ts >= ? order by ts desc, msg_id desc limit ?",
+            "select msg_id, ts, text from hit where uid = ? and ts >= ? order by ts desc, msg_id desc limit ?",
             (uid, since, limit),
         ).fetchall()
 
