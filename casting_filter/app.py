@@ -100,6 +100,7 @@ COMMANDS = [
     ("add", "Добавить чат, где я уже есть, по названию"),
     ("remove", "Перестать смотреть чат и выйти из него"),
     ("status", "Что происходит"),
+    ("maybe", "Присылать ли сомнительные кастинги"),
     ("invite", "Пригласить ещё одного человека"),
     ("users", "Кто ещё получает кастинги"),
 ]
@@ -107,6 +108,7 @@ COMMANDS = [
 MEMBER_COMMANDS = [
     ("profile", "Показать или изменить профиль"),
     ("status", "Что происходит"),
+    ("maybe", "Присылать ли сомнительные кастинги"),
 ]
 
 HELP = """\
@@ -118,6 +120,7 @@ HELP = """\
 /remove и номера из /list — перестать смотреть чаты и выйти из них
 /add и название — добавить чат, где я уже есть
 /status — что происходит
+/maybe — присылать ли сомнительные кастинги
 /invite — ссылка-приглашение: кастинги по своему профилю из этих же чатов
 /users — кого ты пригласил; /kick и номер — убрать
 Ссылка на чат, пост или папку — смотреть эти чаты"""
@@ -127,7 +130,13 @@ MEMBER_HELP = """\
 профилю. Если сомневаюсь — тоже присылаю.
 
 /profile — показать профиль; /profile и текст — заменить его
-/status — что происходит"""
+/status — что происходит
+/maybe — присылать ли сомнительные кастинги"""
+
+MAYBE_STATE = {
+    True: "Сомнительные кастинги: присылаю (/maybe — только точные)",
+    False: "Сомнительные кастинги: не присылаю (/maybe — присылать)",
+}
 
 INVITE_TTL = 7 * 86400  # s; an /invite link not used by then no longer works
 
@@ -571,6 +580,14 @@ class App:
         uids = [self.owner, *(uid for _, uid, _ in self.store.members())]
         return [(uid, p) for uid in uids if (p := self.profile_of(uid))]
 
+    def wants_maybe(self, uid: int) -> bool:
+        """Whether to send the posts the model is unsure of (/maybe); yes by default."""
+        return self.store.get("no_maybe" if uid == self.owner else f"no_maybe:{uid}") is None
+
+    def _sent(self, day: dict[str, int], uid: int) -> int:
+        """Of a day's verdicts, how many went out by the current /maybe setting."""
+        return day.get("yes", 0) + (day.get("maybe", 0) if self.wants_maybe(uid) else 0)
+
     def _stat_id(self, uid: int) -> int:
         return 0 if uid == self.owner else uid
 
@@ -957,6 +974,8 @@ class App:
         try:
             if cmd == "/profile":
                 await self.cmd_profile(ev, arg, uid)
+            elif cmd == "/maybe":
+                await self.cmd_maybe(ev, uid)
             elif uid != self.owner:
                 if cmd == "/status":
                     await self.cmd_member_status(ev, uid)
@@ -1028,6 +1047,18 @@ class App:
         self.wake.set()
         await ev.respond("Профиль сохранён. Новые посты буду проверять по нему.")
 
+    async def cmd_maybe(self, ev, uid: int) -> None:
+        """Switches between sending the castings the model is unsure of and not."""
+        key = "no_maybe" if uid == self.owner else f"no_maybe:{uid}"
+        if self.wants_maybe(uid):
+            self.store.set(key, "1")
+            text = ("Теперь присылаю только то, что точно подходит. Сомнительные кастинги "
+                    "не присылаю: какие-то подходящие можно пропустить. Вернуть: /maybe")
+        else:
+            self.store.delete(key)
+            text = "Теперь снова присылаю и сомнительные кастинги. Только точные: /maybe"
+        await ev.respond(text)
+
     # Invited users
 
     async def join(self, ev, token: str) -> bool:
@@ -1091,6 +1122,7 @@ class App:
             return
         uid, name = row
         self.store.delete(f"profile:{uid}")
+        self.store.delete(f"no_maybe:{uid}")
         # Messages to them still on their way would hold their posts (give_up).
         for k in [k for k in self.sending if k.endswith(f":{uid}") and k.startswith(("hit:", "unchecked:"))]:
             del self.sending[k]
@@ -1106,6 +1138,7 @@ class App:
 
     async def cmd_member_status(self, ev, uid: int) -> None:
         lines = ["Профиль: есть" if self.profile_of(uid) else "Профиль: пусто, нужен /profile"]
+        lines.append(MAYBE_STATE[self.wants_maybe(uid)])
         lines.append(f"Чатов смотрю: {len(self.store.chats())}")
         if self.last_ok_poll and self.channels:
             lines.append(f"Все чаты проверены {_ago(time.time() - self.last_ok_poll)} назад")
@@ -1113,7 +1146,7 @@ class App:
             lines.append("Сейчас что-то не так, не все посты проверяются. Владелец бота об этом знает.")
         day = self.store.stats(int(time.time()) - 86400, self._stat_id(uid))
         lines.append(
-            f"За сутки: проверил для тебя {sum(day.values())}, прислал {day.get('yes', 0) + day.get('maybe', 0)}"
+            f"За сутки: проверил для тебя {sum(day.values())}, прислал {self._sent(day, uid)}"
         )
         await ev.respond("\n".join(lines), parse_mode=None)
 
@@ -1131,6 +1164,7 @@ class App:
         if connected:
             lines.append(f"Читаю чаты аккаунтом {await self.account()}")
         lines.append("Профиль: есть" if self.profile else "Профиль: пусто, нужен /profile")
+        lines.append(MAYBE_STATE[self.wants_maybe(self.owner)])
         if members := self.store.members():
             lines.append(f"Ещё получают кастинги: {len(members)} (/users)")
         if not chats:
@@ -1161,7 +1195,7 @@ class App:
                 more = len(self.failed_channels) - MAX_LISTED
                 lines.append("Не проверяю: " + ", ".join(names) + (f" и ещё {more}" if more > 0 else ""))
         lines.append(
-            f"За сутки: просмотрено {sum(day.values())}, прислал {day.get('yes', 0) + day.get('maybe', 0)}"
+            f"За сутки: просмотрено {sum(day.values())}, прислал {self._sent(day, self.owner)}"
         )
         await ev.respond("\n".join(lines), parse_mode=None)
 
@@ -1954,7 +1988,7 @@ class App:
                              post.msg_ids[0], uid, v.verdict, v.reason)
                     self.verdicts[key] = v
 
-                if v.verdict in ("yes", "maybe"):
+                if v.verdict == "yes" or (v.verdict == "maybe" and self.wants_maybe(uid)):
                     try:
                         await self.send_hit(post, uid, v.verdict, v.reason)
                     except Exception as e:
