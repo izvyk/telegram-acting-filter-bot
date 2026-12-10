@@ -3,8 +3,10 @@
 - `user`: the bot's own Telegram account, logged in on the server
   (`casting-filter login`). It reads the chats in the bot's list; it may be
   in other chats too, those are left alone.
-- `bot`: the actor's bot. Talks only to him: his profile, the list of chats
-  (links to add, /list, /remove), and the castings that may fit.
+- `bot`: the actor's bot. Talks to him, the owner: his profile, the list of
+  chats (links to add, /list, /remove), and the castings that may fit. He can
+  invite others (/invite): each has a profile of their own and gets the
+  castings that may fit them, from the same chats; the list stays his.
 
 Leaning towards sending: a missed casting is worse than an extra message.
 """
@@ -17,6 +19,7 @@ import html
 import logging
 import os
 import re
+import secrets
 import signal
 import sys
 import time
@@ -97,6 +100,13 @@ COMMANDS = [
     ("add", "Добавить чат, где я уже есть, по названию"),
     ("remove", "Перестать смотреть чат и выйти из него"),
     ("status", "Что происходит"),
+    ("invite", "Пригласить ещё одного человека"),
+    ("users", "Кто ещё получает кастинги"),
+]
+# Invited users: their profile only, the list of chats is the owner's.
+MEMBER_COMMANDS = [
+    ("profile", "Показать или изменить профиль"),
+    ("status", "Что происходит"),
 ]
 
 HELP = """\
@@ -108,7 +118,18 @@ HELP = """\
 /remove и номера из /list — перестать смотреть чаты и выйти из них
 /add и название — добавить чат, где я уже есть
 /status — что происходит
+/invite — ссылка-приглашение: кастинги по своему профилю из этих же чатов
+/users — кого ты пригласил; /kick и номер — убрать
 Ссылка на чат, пост или папку — смотреть эти чаты"""
+
+MEMBER_HELP = """\
+Я смотрю чаты с кастингами и присылаю те, что могут тебе подойти по твоему \
+профилю. Если сомневаюсь — тоже присылаю.
+
+/profile — показать профиль; /profile и текст — заменить его
+/status — что происходит"""
+
+INVITE_TTL = 7 * 86400  # s; an /invite link not used by then no longer works
 
 PROFILE_HOWTO = """\
 Пришли /profile и дальше текст целиком, своими словами. Я учитываю только то, что \
@@ -425,6 +446,15 @@ def _per_post_error(e: BaseException) -> bool:
     return True
 
 
+def _lasting_send_error(e: BaseException) -> bool:
+    """Whether a message to someone failed for good (blocked bot, account
+    gone, unknown user) rather than for now (network, flood wait, timeout)."""
+    if isinstance(e, (errors.FloodWaitError, errors.ServerError, errors.TimedOutError,
+                      errors.UnauthorizedError, ConnectionError, OSError, asyncio.TimeoutError)):
+        return False
+    return isinstance(e, (errors.RPCError, ValueError))
+
+
 class App:
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -461,6 +491,8 @@ class App:
         self.invites_paused_until = 0.0
         # How the owner finds the reader account (see account()).
         self.account_name: str | None = None
+        # The bot's username, for /invite links.
+        self.bot_name: str | None = None
 
         # The last poll that read every channel.
         self.last_ok_poll: float | None = None
@@ -518,8 +550,9 @@ class App:
         # Per post (peer, msg_id): counted failures and the time of the
         # first one; a restart just allows a few more.
         self.attempts: dict[tuple[int, int], tuple[int, float]] = {}
-        # Verdicts of posts whose delivery failed: not asked of the model again.
-        self.verdicts: dict[tuple[int, int], object] = {}
+        # Verdicts of posts whose delivery failed, per (peer, msg_id, person):
+        # not asked of the model again.
+        self.verdicts: dict[tuple[int, int, int], object] = {}
 
     @property
     def owner(self) -> int:
@@ -527,7 +560,34 @@ class App:
 
     @property
     def profile(self) -> str | None:
-        return self.store.get("profile")
+        return self.profile_of(self.owner)
+
+    def profile_of(self, uid: int) -> str | None:
+        return self.store.get("profile" if uid == self.owner else f"profile:{uid}")
+
+    def audience(self) -> list[tuple[int, str]]:
+        """(uid, profile) of everyone posts are checked for: the owner and the
+        users he invited, those with a profile."""
+        uids = [self.owner, *(uid for _, uid, _ in self.store.members())]
+        return [(uid, p) for uid in uids if (p := self.profile_of(uid))]
+
+    def _stat_id(self, uid: int) -> int:
+        return 0 if uid == self.owner else uid
+
+    def _post_key(self, kind: str, post: "Post", uid: int) -> str:
+        """Key of a message about a post to one person (see notify). The
+        owner's keys are as they were before there were other users."""
+        base = f"{kind}:{post.peer}:{post.msg_ids[0]}"
+        return base if uid == self.owner else f"{base}:{uid}"
+
+    def _seen_prefix(self, uid: int) -> str:
+        """Dedup keys are per person: the owner's are as they always were."""
+        return "" if uid == self.owner else f"u{uid}:"
+
+    def _sending_any(self, kind: str, peer: int, msg_id: int) -> bool:
+        """Whether a message of this kind about this post, to anyone, is on its way."""
+        base = f"{kind}:{peer}:{msg_id}"
+        return any(k == base or k.startswith(base + ":") for k in self.sending)
 
     def progress(self) -> None:
         # Monotonic: a clock step (NTP after boot) must not look like a hang.
@@ -567,8 +627,8 @@ class App:
 
     # Messages to the owner
 
-    async def notify(self, key: str, text: str, **kwargs) -> None:
-        """Send a message to the owner; raises if it wasn't delivered.
+    async def notify(self, key: str, text: str, to: int | None = None, **kwargs) -> None:
+        """Send a message to the owner (or to `to`); raises if it wasn't delivered.
 
         Gives up waiting after NOTIFY_TIMEOUT (Telethon would wait for an
         unreachable DC forever) but never sends the same message twice: a
@@ -576,9 +636,10 @@ class App:
         the connection is back. So the send stays pending under its key,
         and the next call for that key waits for the same one.
         """
+        to = self.owner if to is None else to
         send = self.sending.get(key)
         if send is None:
-            send = asyncio.ensure_future(self.bot.send_message(self.owner, text, **kwargs))
+            send = asyncio.ensure_future(self.bot.send_message(to, text, **kwargs))
             # Its error is read below, or never if nobody asks again.
             send.add_done_callback(lambda t: t.cancelled() or t.exception())
             self.sending[key] = send
@@ -586,6 +647,9 @@ class App:
         if not done:
             raise TimeoutError(f"not delivered within {NOTIFY_TIMEOUT} s, still trying")
         self.sending.pop(key, None)
+        if to != self.owner:
+            send.result()
+            return
         try:
             send.result()
         except (errors.UserIsBlockedError, errors.InputUserDeactivatedError):
@@ -759,15 +823,24 @@ class App:
         self.watchdog_task = asyncio.create_task(self.watchdog())
         try:
             try:
+                me = await self.bot.get_me()
+                self.bot_name = me.username
+                log.info("bot @%s up, owner %s, users %d", me.username, self.owner, len(self.store.members()))
                 await self.bot(
                     functions.bots.SetBotCommandsRequest(
                         scope=types.BotCommandScopeDefault(),
                         lang_code="",
+                        commands=[types.BotCommand(c, d) for c, d in MEMBER_COMMANDS],
+                    )
+                )
+                # His own menu; a bot only knows him once he has written to it.
+                await self.bot(
+                    functions.bots.SetBotCommandsRequest(
+                        scope=types.BotCommandScopePeer(await self.bot.get_input_entity(self.owner)),
+                        lang_code="",
                         commands=[types.BotCommand(c, d) for c, d in COMMANDS],
                     )
                 )
-                me = await self.bot.get_me()
-                log.info("bot @%s up, owner %s", me.username, self.owner)
             except asyncio.CancelledError:
                 # stop() disconnected the bot under the request: a clean stop.
                 if not self.stopping:
@@ -853,30 +926,48 @@ class App:
             except Exception:
                 log.exception("watchdog")
 
-    # Bot: messages from the owner
+    # Bot: messages from the owner and the users he invited
 
     async def on_message(self, ev) -> None:
-        if ev.sender_id != self.owner:
-            log.info("message from %s, who is not the owner", ev.sender_id)
+        uid = ev.sender_id
+        text = (ev.raw_text or "").strip()
+        mark = f"last_command:{self.cfg.bot_token.split(':')[0]}"
+        if uid != self.owner and not self.store.is_member(uid):
+            m = re.fullmatch(r"/start\s+(\S+)", text)
+            if m and await self.join(ev, m.group(1)):
+                # Not again as a member's /start if catch_up replays it.
+                self.store.set(mark, str(max(ev.id, int(self.store.get(mark) or 0))))
+                return
+            log.info("message from %s, who is neither the owner nor invited", uid)
             return
         # catch_up replays the messages since the bot's session was last
         # saved (hourly): after a crash, a link and a /remove of the same
         # chat would replay as a rejoin. Marked before it is handled: a crash
         # in the middle costs that one command, not a second run of it.
-        # Message ids count per bot: another BOT_TOKEN starts anew.
-        mark = f"last_command:{self.cfg.bot_token.split(':')[0]}"
+        # Message ids count per bot, across all its chats: another BOT_TOKEN
+        # starts anew (hence the bot's id in the mark).
         if ev.id <= int(self.store.get(mark) or 0):
             log.info("message %s handled before, skipped", ev.id)
             return
         self.store.set(mark, str(ev.id))
-        text = (ev.raw_text or "").strip()
         m = re.match(r"^(/\w+)(?:@\w+)?\s*(.*)$", text, re.S)
         cmd, arg = (m.group(1).lower(), m.group(2).strip()) if m else ("", "")
         # Links hidden behind words count too (a forwarded list of chats).
         urls = " ".join(e.url for e in ev.message.entities or [] if isinstance(e, types.MessageEntityTextUrl))
         try:
             if cmd == "/profile":
-                await self.cmd_profile(ev, arg)
+                await self.cmd_profile(ev, arg, uid)
+            elif uid != self.owner:
+                if cmd == "/status":
+                    await self.cmd_member_status(ev, uid)
+                else:
+                    await self.cmd_member_start(ev, uid)
+            elif cmd == "/invite":
+                await self.cmd_invite(ev)
+            elif cmd == "/users":
+                await self.cmd_users(ev)
+            elif cmd == "/kick":
+                await self.cmd_kick(ev, arg)
             elif cmd == "/status":
                 await self.cmd_status(ev)
             elif cmd == "/list":
@@ -926,16 +1017,105 @@ class App:
             steps.append("Сейчас что-то не так. Подробности: /status")
         await ev.respond("\n\n".join(["Привет!", *steps, HELP]), parse_mode=None)
 
-    async def cmd_profile(self, ev, arg: str) -> None:
+    async def cmd_profile(self, ev, arg: str, uid: int) -> None:
         if not arg:
-            current = self.profile or "(пока пусто)"
-            # parse_mode=None: his text as he wrote it, ** and _ included.
+            current = self.profile_of(uid) or "(пока пусто)"
+            # parse_mode=None: the text as written, ** and _ included.
             await ev.respond(f"Твой профиль:\n\n{current}\n\nЧтобы изменить: " + PROFILE_HOWTO,
                              parse_mode=None)
             return
-        self.store.set("profile", arg)
+        self.store.set("profile" if uid == self.owner else f"profile:{uid}", arg)
         self.wake.set()
         await ev.respond("Профиль сохранён. Новые посты буду проверять по нему.")
+
+    # Invited users
+
+    async def join(self, ev, token: str) -> bool:
+        """Someone came by an /invite link: whether the link was good."""
+        sent = self.store.get(f"invite_link:{token}")
+        if sent is None:
+            return False
+        if time.time() - float(sent) > INVITE_TTL:
+            self.store.delete(f"invite_link:{token}")
+            await ev.respond("Это приглашение устарело. Попроси новое.")
+            return True
+        sender = await ev.get_sender()
+        name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)]))
+        if username := getattr(sender, "username", None):
+            name = f"{name} (@{username})" if name else f"@{username}"
+        name = name or str(ev.sender_id)
+        num = self.store.add_member(ev.sender_id, name)
+        self.store.delete(f"invite_link:{token}")  # one person per link
+        log.info("user %s joined as %d", ev.sender_id, num)
+        await ev.respond(
+            "Привет! Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n"
+            + PROFILE_HOWTO + "\n\n" + MEMBER_HELP,
+            parse_mode=None,
+        )
+        await self.tell(f"joined:{ev.sender_id}", f"По твоему приглашению пришёл(-ла) {name}. Все: /users")
+        return True
+
+    async def cmd_invite(self, ev) -> None:
+        if self.bot_name is None:
+            self.bot_name = (await self.bot.get_me()).username
+        token = secrets.token_urlsafe(12)
+        self.store.set(f"invite_link:{token}", str(time.time()))
+        await ev.respond(
+            f"Ссылка для одного человека, действует {INVITE_TTL // 86400} дней:\n"
+            f"https://t.me/{self.bot_name}?start={token}\n\n"
+            "Кто по ней придёт, будет получать кастинги из этих же чатов по своему профилю. "
+            "Список чатов останется твоим: менять его может только ты. Кто пришёл: /users",
+            parse_mode=None, link_preview=False,
+        )
+
+    async def cmd_users(self, ev) -> None:
+        members = self.store.members()
+        if not members:
+            await ev.respond("Кроме тебя, никого. Пригласить: /invite")
+            return
+        lines = ["Кастинги получают, кроме тебя:"]
+        lines += [
+            f"{num}. {name}" + ("" if self.profile_of(uid) else " — профиль ещё пустой")
+            for num, uid, name in members
+        ]
+        lines += ["", f"Убрать: /kick и номер, например /kick {members[-1][0]}", "Пригласить ещё: /invite"]
+        await ev.respond("\n".join(lines), parse_mode=None)
+
+    async def cmd_kick(self, ev, arg: str) -> None:
+        if not re.fullmatch(r"\d{1,9}", arg):
+            await ev.respond("Напиши /kick и номер из /users, например: /kick 1")
+            return
+        row = self.store.remove_member(int(arg))
+        if row is None:
+            await ev.respond("Такого номера нет. Список: /users")
+            return
+        uid, name = row
+        self.store.delete(f"profile:{uid}")
+        # Messages to them still on their way would hold their posts (give_up).
+        for k in [k for k in self.sending if k.endswith(f":{uid}") and k.startswith(("hit:", "unchecked:"))]:
+            del self.sending[k]
+        log.info("user %s (%s) removed", uid, arg)
+        await ev.respond(f"{name} больше не получает кастинги.", parse_mode=None)
+
+    async def cmd_member_start(self, ev, uid: int) -> None:
+        if not self.profile_of(uid):
+            text = "Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n" + PROFILE_HOWTO
+        else:
+            text = "Привет!"
+        await ev.respond(text + "\n\n" + MEMBER_HELP, parse_mode=None)
+
+    async def cmd_member_status(self, ev, uid: int) -> None:
+        lines = ["Профиль: есть" if self.profile_of(uid) else "Профиль: пусто, нужен /profile"]
+        lines.append(f"Чатов смотрю: {len(self.store.chats())}")
+        if self.last_ok_poll and self.channels:
+            lines.append(f"Все чаты проверены {_ago(time.time() - self.last_ok_poll)} назад")
+        if self.store.get("trouble_since") is not None:
+            lines.append("Сейчас что-то не так, не все посты проверяются. Владелец бота об этом знает.")
+        day = self.store.stats(int(time.time()) - 86400, self._stat_id(uid))
+        lines.append(
+            f"За сутки: проверил для тебя {sum(day.values())}, прислал {day.get('yes', 0) + day.get('maybe', 0)}"
+        )
+        await ev.respond("\n".join(lines), parse_mode=None)
 
     async def cmd_status(self, ev) -> None:
         """Only what is known to be true right now."""
@@ -951,6 +1131,8 @@ class App:
         if connected:
             lines.append(f"Читаю чаты аккаунтом {await self.account()}")
         lines.append("Профиль: есть" if self.profile else "Профиль: пусто, нужен /profile")
+        if members := self.store.members():
+            lines.append(f"Ещё получают кастинги: {len(members)} (/users)")
         if not chats:
             lines.append("Чатов в списке нет, пришли ссылку на чат")
         else:
@@ -1424,9 +1606,9 @@ class App:
                 problems.append(e)
             self.progress()
         await self.tell_gone()
-        if not self.profile:
-            # The list is kept up (join requests, chats left) without it, but
-            # posts can't be checked yet; /start says what's missing.
+        if not self.audience():
+            # The list is kept up (join requests, chats left) without a
+            # profile, but posts can't be checked yet; /start says what's missing.
             return
         if not self.channels:
             # An empty list, or only chats the account is no longer in: he
@@ -1665,14 +1847,15 @@ class App:
                 # new post), so it isn't counted again while the cursor is
                 # held before it.
                 self.attempts.pop(key, None)
-                self.verdicts.pop(key, None)
+                for k in [k for k in self.verdicts if k[:2] == key]:
+                    del self.verdicts[k]
                 mark = f"old:{peer}:{key[1]}"
                 if not self.store.seen(mark) and not any(self.store.seen(k) for k in _keys(post)):
                     self.skipped_old += 1
                     self.store.mark_seen(mark)
             else:
                 try:
-                    if f"unchecked:{peer}:{key[1]}" in self.sending:
+                    if self._sending_any("unchecked", peer, key[1]):
                         # Its unchecked copy is still on its way: wait for
                         # that, not a second copy (or a hit) on top of it.
                         await self.send_unchecked(post)
@@ -1723,62 +1906,95 @@ class App:
             n += 1
         self.attempts[key] = (n, first)
         log.warning("post %s/%s failed (%d counted): %r", key[0], key[1], n, e)
-        if f"hit:{key[0]}:{key[1]}" in self.sending:
+        if self._sending_any("hit", key[0], key[1]):
             # The hit is still on its way: an unchecked copy could reach him
             # twice. Once that send has failed for good, the rules below apply.
             return False
         return works and (n >= MAX_ATTEMPTS or now - first >= HOLD_MAX)
 
     async def handle(self, post: Post) -> None:
-        """Classify a post and send it if it may fit; raises if not done."""
-        keys = _keys(post)
-        if any(k in self.inflight or self.store.seen(k) for k in keys):
-            log.debug("seen, skipped: %s/%s", post.peer, post.msg_ids[0])
-            return
-        key = (post.peer, post.msg_ids[0])
-        self.inflight.update(keys)
-        try:
-            v = self.verdicts.get(key)
-            if v is None:
-                if self.poll_llm_ok == 0 and self.poll_llm_fail >= LLM_BREAKER:
-                    raise ModelSkipped(f"the model failed {self.poll_llm_fail} times this poll")
-                # Photos only, at most ~1 MB each; videos and files are never downloaded.
-                images: list[bytes] = []
-                for m in post.photos[:MAX_IMAGES]:
-                    size = _photo_size(m.media.photo)
-                    if size is None:
-                        continue
-                    data = await self.user.download_media(m, file=bytes, thumb=size)
-                    if data:
-                        images.append(data)
+        """Classify a post for everyone with a profile and send it to those
+        it may fit; raises if it isn't done for someone. Done is per person:
+        the next try only asks for those it isn't done for."""
+        error: BaseException | None = None
+        images: list[bytes] | None = None
+        model_failed = False
+        for uid, profile in self.audience():
+            keys = [self._seen_prefix(uid) + k for k in _keys(post)]
+            if any(k in self.inflight or self.store.seen(k) for k in keys):
+                log.debug("seen, skipped: %s/%s for %s", post.peer, post.msg_ids[0], uid)
+                continue
+            key = (post.peer, post.msg_ids[0], uid)
+            self.inflight.update(keys)
+            try:
+                v = self.verdicts.get(key)
+                if v is None:
+                    if self.poll_llm_ok == 0 and self.poll_llm_fail >= LLM_BREAKER:
+                        raise ModelSkipped(f"the model failed {self.poll_llm_fail} times this poll")
+                    if images is None:
+                        images = await self._images(post)
+                    async with self.llm_sem:
+                        try:
+                            v = await self.llm.classify(profile, post.text, images)
+                        except Exception as e:
+                            # A bad reply is a ValueError, not an OpenAIError:
+                            # poll_once weighs them all. Once per post, not
+                            # per profile (the profiles after it wait for the
+                            # next try): one bad post must not look like a
+                            # model outage, nor trip LLM_BREAKER by itself.
+                            self.poll_llm_fail += 1
+                            self.poll_llm_error = e
+                            self.llm_last_ok = False
+                            model_failed = True
+                            raise
+                    self.poll_llm_ok += 1
+                    self.llm_last_ok = True
+                    self.store.add_verdict(v.verdict, self._stat_id(uid))
+                    log.info("%s/%s for %s: %s (%s)", getattr(post.entity, "title", post.peer),
+                             post.msg_ids[0], uid, v.verdict, v.reason)
+                    self.verdicts[key] = v
 
-                async with self.llm_sem:
+                if v.verdict in ("yes", "maybe"):
                     try:
-                        v = await self.llm.classify(self.profile, post.text, images)
+                        await self.send_hit(post, uid, v.verdict, v.reason)
                     except Exception as e:
-                        # A bad reply is a ValueError, not an OpenAIError:
-                        # poll_once weighs them all.
-                        self.poll_llm_fail += 1
-                        self.poll_llm_error = e
-                        self.llm_last_ok = False
-                        raise
-                self.poll_llm_ok += 1
-                self.llm_last_ok = True
-                self.store.add_verdict(v.verdict)
-                log.info("%s/%s: %s (%s)", getattr(post.entity, "title", post.peer), key[1], v.verdict, v.reason)
-                self.verdicts[key] = v
+                        if uid == self.owner or not _lasting_send_error(e):
+                            raise  # his posts wait (e.g. until he unblocks the bot)
+                        # An invited user who can't be reached (blocked the
+                        # bot, account gone) doesn't hold the chat up.
+                        log.info("user %s can't be reached (%r): post %s/%s dropped for them",
+                                 uid, e, post.peer, post.msg_ids[0])
+                self._done(post, uid, keys)
+                self.handled_at = time.time()
+            except (errors.FloodWaitError, errors.UnauthorizedError):
+                raise
+            except Exception as e:
+                error = error or e
+                if model_failed or isinstance(e, ModelSkipped):
+                    break
+            finally:
+                self.inflight.difference_update(keys)
+                # One model call per profile: the watchdog's budget is per call.
+                self.progress()
+        if error is not None:
+            raise error
 
-            if v.verdict in ("yes", "maybe"):
-                await self.send_hit(post, v.verdict, v.reason)
-            self._done(post, keys)
-            self.handled_at = time.time()
-        finally:
-            self.inflight.difference_update(keys)
+    async def _images(self, post: Post) -> list[bytes]:
+        """Photos only, at most ~1 MB each; videos and files are never downloaded."""
+        images: list[bytes] = []
+        for m in post.photos[:MAX_IMAGES]:
+            size = _photo_size(m.media.photo)
+            if size is None:
+                continue
+            data = await self.user.download_media(m, file=bytes, thumb=size)
+            if data:
+                images.append(data)
+        return images
 
-    def _done(self, post: Post, keys: list[str]) -> None:
+    def _done(self, post: Post, uid: int, keys: list[str]) -> None:
         for k in keys:
             self.store.mark_seen(k)
-        self.verdicts.pop((post.peer, post.msg_ids[0]), None)
+        self.verdicts.pop((post.peer, post.msg_ids[0], uid), None)
 
     def _message(self, post: Post, mark: str, reason: str = "", quote: bool = True) -> str:
         parts = [f"<b>{mark}</b> · {html.escape(getattr(post.entity, 'title', '') or '')}"]
@@ -1793,19 +2009,36 @@ class App:
             parts.append(f'<a href="{link}">Открыть пост</a>')
         return "\n\n".join(parts)
 
-    async def send_hit(self, post: Post, verdict: str, reason: str) -> None:
+    async def send_hit(self, post: Post, uid: int, verdict: str, reason: str) -> None:
         # Raises if not delivered (also when he blocked the bot): the post waits.
         text = self._message(post, "✅ Подходит" if verdict == "yes" else "🤔 Возможно подходит", reason)
-        await self.notify(f"hit:{post.peer}:{post.msg_ids[0]}", text, parse_mode="html", link_preview=False)
+        await self.notify(self._post_key("hit", post, uid), text, to=uid, parse_mode="html", link_preview=False)
 
     async def send_unchecked(self, post: Post) -> None:
-        """A post that kept failing: better shown unchecked than lost."""
-        await self.notify(
-            f"unchecked:{post.peer}:{post.msg_ids[0]}",
-            self._message(post, "⚠️ Не смог проверить, посмотри сам", quote=False),
-            parse_mode="html", link_preview=False,
-        )
-        self._done(post, _keys(post))
+        """A post that kept failing: better shown unchecked than lost. To
+        everyone it isn't done for yet; raises if it didn't reach someone."""
+        error: BaseException | None = None
+        for uid, _ in self.audience():
+            keys = [self._seen_prefix(uid) + k for k in _keys(post)]
+            if any(self.store.seen(k) for k in keys):
+                continue
+            try:
+                await self.notify(
+                    self._post_key("unchecked", post, uid),
+                    self._message(post, "⚠️ Не смог проверить, посмотри сам", quote=False),
+                    to=uid, parse_mode="html", link_preview=False,
+                )
+            except (errors.FloodWaitError, errors.UnauthorizedError):
+                raise
+            except Exception as e:
+                if uid == self.owner or not _lasting_send_error(e):
+                    error = error or e
+                    continue
+                log.info("user %s can't be reached (%r): post %s/%s dropped for them",
+                         uid, e, post.peer, post.msg_ids[0])
+            self._done(post, uid, keys)
+        if error is not None:
+            raise error
 
 
 async def login(cfg: Config) -> None:

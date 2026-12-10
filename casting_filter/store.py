@@ -1,4 +1,4 @@
-"""SQLite state: the profile, the watched chats, per-chat read cursors, dedup keys and verdict counts."""
+"""SQLite state: profiles, users, the watched chats, per-chat read cursors, dedup keys and verdict counts."""
 
 import sqlite3
 import time
@@ -17,6 +17,14 @@ create table if not exists chat (
     num integer primary key autoincrement,
     peer integer not null unique,
     title text not null,
+    added_at integer not null
+);
+-- People the owner invited (/invite): each gets castings by a profile of
+-- their own. num is what /users shows and /kick takes, never given again.
+create table if not exists member (
+    num integer primary key autoincrement,
+    uid integer not null unique,
+    name text not null,
     added_at integer not null
 );
 create table if not exists invite (
@@ -38,6 +46,9 @@ class Store:
         self.db.execute("pragma journal_mode = wal")
         self.db.execute("pragma synchronous = normal")
         self.db.executescript(SCHEMA)
+        # Verdicts per person (0: the owner); older rows were all his.
+        if "uid" not in {r[1] for r in self.db.execute("pragma table_info(verdict)")}:
+            self.db.execute("alter table verdict add column uid integer not null default 0")
         self.db.commit()
 
     def close(self) -> None:
@@ -116,6 +127,29 @@ class Store:
                 # Added again later, it starts from new posts.
                 self.db.execute("delete from cursor where peer = ?", row)
 
+    # Invited users
+
+    def members(self) -> list[tuple[int, int, str]]:
+        """(num, uid, name) of every invited user, in the order they came."""
+        return self.db.execute("select num, uid, name from member order by num").fetchall()
+
+    def is_member(self, uid: int) -> bool:
+        return self.db.execute("select 1 from member where uid = ?", (uid,)).fetchone() is not None
+
+    def add_member(self, uid: int, name: str) -> int:
+        self._write(
+            "insert into member (uid, name, added_at) values (?, ?, ?) on conflict (uid) do nothing",
+            (uid, name, int(time.time())),
+        )
+        return self.db.execute("select num from member where uid = ?", (uid,)).fetchone()[0]
+
+    def remove_member(self, num: int) -> tuple[int, str] | None:
+        """(uid, name) of the user removed, None if there's no such number."""
+        row = self.db.execute("select uid, name from member where num = ?", (num,)).fetchone()
+        if row:
+            self._write("delete from member where num = ?", (num,))
+        return row
+
     # Join requests waiting for an admin
 
     def invites(self) -> list[tuple[str, str, int | None, int]]:
@@ -163,12 +197,13 @@ class Store:
 
     # Verdict counts for /status
 
-    def add_verdict(self, verdict: str) -> None:
-        self._write("insert into verdict (ts, verdict) values (?, ?)", (int(time.time()), verdict))
+    def add_verdict(self, verdict: str, uid: int = 0) -> None:
+        """uid: 0 for the owner."""
+        self._write("insert into verdict (ts, verdict, uid) values (?, ?, ?)", (int(time.time()), verdict, uid))
 
-    def stats(self, since: int) -> dict[str, int]:
+    def stats(self, since: int, uid: int = 0) -> dict[str, int]:
         rows = self.db.execute(
-            "select verdict, count(*) from verdict where ts >= ? group by verdict", (since,)
+            "select verdict, count(*) from verdict where ts >= ? and uid = ? group by verdict", (since, uid)
         ).fetchall()
         return dict(rows)
 
