@@ -27,6 +27,15 @@ create table if not exists member (
     name text not null,
     added_at integer not null
 );
+-- Castings sent lately, per person: a later post of the same one isn't
+-- sent again (or replaces it, if better). msg_id: the bot's message.
+create table if not exists hit (
+    uid integer not null,
+    msg_id integer not null,
+    ts integer not null,
+    text text not null,
+    primary key (uid, msg_id)
+);
 create table if not exists invite (
     k text primary key,
     title text not null,
@@ -195,6 +204,22 @@ class Store:
     def mark_seen(self, key: str) -> None:
         self._write("insert or ignore into seen (k, ts) values (?, ?)", (key, int(time.time())))
 
+    # Castings sent lately
+
+    def recent_hits(self, uid: int, since: int, limit: int) -> list[tuple[int, str]]:
+        """(msg_id, text) of what was sent to uid since then, newest first."""
+        return self.db.execute(
+            "select msg_id, text from hit where uid = ? and ts >= ? order by ts desc, msg_id desc limit ?",
+            (uid, since, limit),
+        ).fetchall()
+
+    def add_hit(self, uid: int, msg_id: int, text: str) -> None:
+        self._write("insert or replace into hit (uid, msg_id, ts, text) values (?, ?, ?, ?)",
+                    (uid, msg_id, int(time.time()), text))
+
+    def remove_hit(self, uid: int, msg_id: int) -> None:
+        self._write("delete from hit where uid = ? and msg_id = ?", (uid, msg_id))
+
     # Verdict counts for /status
 
     def add_verdict(self, verdict: str, uid: int = 0) -> None:
@@ -211,4 +236,5 @@ class Store:
         old = int(time.time()) - KEEP
         self.db.execute("delete from seen where ts < ?", (old,))
         self.db.execute("delete from verdict where ts < ?", (old,))
+        self.db.execute("delete from hit where ts < ?", (old,))
         self.db.commit()

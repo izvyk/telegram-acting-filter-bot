@@ -59,6 +59,12 @@ MAX_FAILS_PER_POLL = 3  # failed posts per channel per poll; the rest wait for t
 MAX_IMAGES = 3  # per post, for the model
 MAX_PHOTO_BYTES = 1_000_000  # the largest JPEG size of a photo we download
 EXCERPT = 900  # chars of the post quoted in the bot's message
+# A casting sent within this long, among the last SAME_RECENT sent to a
+# person, isn't sent again: the model is asked if a new hit is one of them.
+SAME_WINDOW = 3 * 86400  # s
+SAME_RECENT = 10
+SAME_TEXT = 700  # chars of a sent post kept to compare with
+SAME_MIN_TEXT = 40  # chars; shorter posts (a photo, "актуально") aren't compared
 MAX_REASON = 500  # chars of the model's reason; a message may have 4096
 AUTH_CHECK_TIMEOUT = 15  # s; /start and /status don't wait longer
 NOTIFY_TIMEOUT = 60  # s; a message to the owner that takes longer counts as not sent
@@ -559,6 +565,9 @@ class App:
         # Per post (peer, msg_id): counted failures and the time of the
         # first one; a restart just allows a few more.
         self.attempts: dict[tuple[int, int], tuple[int, float]] = {}
+        # One hit at a time per person: two copies of a casting from two chats
+        # at once must not both pass the same-casting check.
+        self.hit_locks: dict[int, asyncio.Lock] = {}
         # Verdicts of posts whose delivery failed, per (peer, msg_id, person):
         # not asked of the model again.
         self.verdicts: dict[tuple[int, int, int], object] = {}
@@ -644,8 +653,9 @@ class App:
 
     # Messages to the owner
 
-    async def notify(self, key: str, text: str, to: int | None = None, **kwargs) -> None:
-        """Send a message to the owner (or to `to`); raises if it wasn't delivered.
+    async def notify(self, key: str, text: str, to: int | None = None, **kwargs):
+        """Send a message to the owner (or to `to`); the message sent. Raises
+        if it wasn't delivered.
 
         Gives up waiting after NOTIFY_TIMEOUT (Telethon would wait for an
         unreachable DC forever) but never sends the same message twice: a
@@ -665,14 +675,14 @@ class App:
             raise TimeoutError(f"not delivered within {NOTIFY_TIMEOUT} s, still trying")
         self.sending.pop(key, None)
         if to != self.owner:
-            send.result()
-            return
+            return send.result()
         try:
-            send.result()
+            sent = send.result()
         except (errors.UserIsBlockedError, errors.InputUserDeactivatedError):
             self.owner_blocked = True
             raise
         self.owner_blocked = False
+        return sent
 
     async def tell(self, key: str, text: str) -> bool:
         try:
@@ -2044,9 +2054,42 @@ class App:
         return "\n\n".join(parts)
 
     async def send_hit(self, post: Post, uid: int, verdict: str, reason: str) -> None:
-        # Raises if not delivered (also when he blocked the bot): the post waits.
-        text = self._message(post, "✅ Подходит" if verdict == "yes" else "🤔 Возможно подходит", reason)
-        await self.notify(self._post_key("hit", post, uid), text, to=uid, parse_mode="html", link_preview=False)
+        """Raises if not delivered (also when he blocked the bot): the post waits.
+
+        Not sent if it is a casting sent to them lately, unless its terms
+        are better: then it replaces that message. If the model can't tell,
+        it is sent: a repeat is better than a miss."""
+        async with self.hit_locks.setdefault(uid, asyncio.Lock()):
+            replaces = None
+            key = self._post_key("hit", post, uid)
+            if key not in self.sending and len(post.text) >= SAME_MIN_TEXT:
+                recent = self.store.recent_hits(uid, int(time.time()) - SAME_WINDOW, SAME_RECENT)
+                if recent:
+                    try:
+                        async with self.llm_sem:
+                            same, better = await self.llm.same_as(post.text[:SAME_TEXT], [t for _, t in recent])
+                    except Exception as e:
+                        log.warning("same-casting check for %s/%s failed, sending: %r",
+                                    post.peer, post.msg_ids[0], e)
+                        same, better = None, False
+                    if same is not None:
+                        if not better:
+                            log.info("%s/%s for %s: same as message %s sent before, not sent",
+                                     post.peer, post.msg_ids[0], uid, recent[same][0])
+                            return
+                        replaces = recent[same][0]
+                        log.info("%s/%s for %s: better than message %s sent before, replacing it",
+                                 post.peer, post.msg_ids[0], uid, replaces)
+            text = self._message(post, "✅ Подходит" if verdict == "yes" else "🤔 Возможно подходит", reason)
+            sent = await self.notify(key, text, to=uid, parse_mode="html", link_preview=False)
+            if sent is not None and len(post.text) >= SAME_MIN_TEXT:
+                self.store.add_hit(uid, sent.id, post.text[:SAME_TEXT])
+            if replaces is not None:
+                self.store.remove_hit(uid, replaces)
+                try:
+                    await self.bot.delete_messages(uid, [replaces])
+                except Exception as e:
+                    log.warning("deleting the replaced message %s for %s: %r", replaces, uid, e)
 
     async def send_unchecked(self, post: Post) -> None:
         """A post that kept failing: better shown unchecked than lost. To
