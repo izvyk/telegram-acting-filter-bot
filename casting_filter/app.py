@@ -2,7 +2,8 @@
 
 - `user`: the bot's own Telegram account, logged in on the server
   (`casting-filter login`). It reads the chats in the bot's list; it may be
-  in other chats too, those are left alone.
+  in other chats too, those are left alone. A new message in a chat of the
+  list gets that chat read at once; every chat is also polled now and then.
 - `bot`: the actor's bot. Talks to him, the owner: his profile, the list of
   chats (links to add, /list, /remove), and the castings that may fit. He can
   invite others (/invite): each has a profile of their own and gets the
@@ -12,6 +13,7 @@ Leaning towards sending: a missed casting is worse than an extra message.
 """
 
 import asyncio
+import contextvars
 import datetime as dt
 import getpass
 import hashlib
@@ -35,6 +37,10 @@ from .store import Store
 
 log = logging.getLogger("casting_filter")
 
+# Set inside a quick read: its work doesn't count as progress of the full
+# poll, or a busy chat would hide a stuck poll from the watchdog.
+_QUICK = contextvars.ContextVar("quick", default=False)
+
 # How the session shows up in the account's Settings → Devices.
 USER_DEVICE = {"device_model": "Casting filter", "system_version": "NixOS", "app_version": "0.1"}
 # Telethon's default gives up after 5 reconnects a second apart and stays
@@ -45,7 +51,13 @@ USER_DEVICE = {"device_model": "Casting filter", "system_version": "NixOS", "app
 RECONNECT = {"connection_retries": None, "retry_delay": 5, "raise_last_call_error": True}
 SESSION_SAVE_INTERVAL = 3600  # s; see QuietSession
 
-POLL_INTERVAL = 300  # s
+# A new message in a chat of the list (an update from Telegram) gets that
+# chat read QUICK_DELAY later: an album arrives whole by then. The full poll
+# of every chat is the safety net, for updates Telegram didn't deliver
+# (after an outage, say).
+QUICK_DELAY = 15  # s
+QUICK_TIMEOUT = 600  # s; a quick read that takes longer is cancelled (the poll retries)
+POLL_INTERVAL = 600  # s
 CATCHUP_HOURS = 24  # a chat added to the list is read from this far back
 CHANNELS_REFRESH = 600  # s between re-reads of the chats and the join requests
 INVITE_WAIT = 7 * 86400  # s; a join request not accepted by then is given up
@@ -76,7 +88,7 @@ NOTIFY_TIMEOUT = 60  # s; a message to the owner that takes longer counts as not
 PROBE_TIMEOUT = 15  # s; the bot not reaching Telegram within this holds a warning back
 PROBE_STALE = 600  # s; a check still pending this long is replaced by a new one
 TG_CONCURRENCY = 3  # parallel history requests
-LLM_CONCURRENCY = 4
+LLM_CONCURRENCY = 6
 # Failed classifications in a poll with none good, after which the model
 # isn't asked again until the next poll: a model that hangs (~9 min a
 # request) would otherwise hold the poll, and his warning, for an hour.
@@ -489,7 +501,8 @@ class App:
             QuietSession(str(cfg.state_dir / "bot")), cfg.api_id, cfg.api_hash,
             catch_up=True, **RECONNECT,
         )
-        # Reads channel history by polling; its updates are not needed.
+        # Reads channel history; its updates (new messages) say which chat
+        # to read now (on_chat_message).
         self.user = TelegramClient(
             QuietSession(str(cfg.state_dir / "user")), cfg.api_id, cfg.api_hash,
             **USER_DEVICE, **RECONNECT,
@@ -570,6 +583,18 @@ class App:
         self.poller: asyncio.Task | None = None
         self.poller_failed = False
         self.watchdog_task: asyncio.Task | None = None
+        # Chats to read soon because a new message came (see on_chat_message):
+        # peer -> when (monotonic). One read of a chat at a time (chat_locks):
+        # two at once would both take the same posts, and one could move the
+        # cursor past a post the other is still failing on.
+        self.quick_due: dict[int, float] = {}
+        self.quick_wake = asyncio.Event()
+        self.quick_task: asyncio.Task | None = None
+        self.quick_reads: set[asyncio.Task] = set()
+        # Chats a quick read is running (or waiting on the lock) for: one at a
+        # time per chat, plus at most one due, however busy the chat is.
+        self.quick_running: set[int] = set()
+        self.chat_locks: dict[int, asyncio.Lock] = {}
         # Dedup keys of posts being classified right now, in any channel.
         self.inflight: set[str] = set()
         # Per post (peer, msg_id): counted failures and the time of the
@@ -629,6 +654,8 @@ class App:
         return any(k == base or k.startswith(base + ":") for k in self.sending)
 
     def progress(self) -> None:
+        if _QUICK.get():
+            return
         # Monotonic: a clock step (NTP after boot) must not look like a hang.
         self.progress_at = time.monotonic()
 
@@ -896,6 +923,7 @@ class App:
             self.on_message, events.NewMessage(incoming=True, func=lambda e: e.is_private)
         )
         await self.bot.start(bot_token=self.cfg.bot_token)
+        self.user.add_event_handler(self.on_chat_message, events.NewMessage(func=lambda e: not e.is_private))
 
         # systemctl stop: disconnect cleanly, so the sessions get saved.
         loop = asyncio.get_running_loop()
@@ -906,6 +934,7 @@ class App:
         self.poller = asyncio.create_task(self.poll_loop())
         self.poller.add_done_callback(self._poller_done)
         self.watchdog_task = asyncio.create_task(self.watchdog())
+        self.quick_task = asyncio.create_task(self.quick_loop())
         try:
             try:
                 me = await self.bot.get_me()
@@ -941,7 +970,8 @@ class App:
                     raise
         finally:
             self.stopping = True
-            tasks = [t for t in (self.poller, self.watchdog_task) if t is not None]
+            tasks = [t for t in (self.poller, self.watchdog_task, self.quick_task, *self.quick_reads)
+                     if t is not None]
             for t in tasks:
                 t.cancel()
             for t in tasks:
@@ -960,7 +990,7 @@ class App:
         self.stopping = True
         # The poller first: a poll finishing against a disconnected bot
         # would record trouble that isn't there.
-        for t in (self.poller, self.watchdog_task):
+        for t in (self.poller, self.watchdog_task, self.quick_task, *self.quick_reads):
             if t is not None:
                 t.cancel()
         asyncio.ensure_future(self.bot.disconnect())
@@ -1904,7 +1934,68 @@ class App:
             if await self.tell(f"invite:{key}", text):
                 self.store.remove_invite(key)
 
-    async def poll_channel(self, peer: int, entity) -> None:
+    # Reading a chat as soon as something is posted
+
+    async def on_chat_message(self, ev) -> None:
+        """A new message in some chat of the reader account: if the chat is in
+        the list, read it shortly (the first message of a burst sets when)."""
+        peer = ev.chat_id
+        if peer in self.channels and peer not in self.quick_due:
+            self.quick_due[peer] = time.monotonic() + QUICK_DELAY
+            self.quick_wake.set()
+
+    async def quick_loop(self) -> None:
+        while True:
+            try:
+                now = time.monotonic()
+                due = [p for p, t in self.quick_due.items() if t <= now]
+                for peer in due:
+                    if peer in self.quick_running:
+                        self.quick_due[peer] = now + QUICK_DELAY  # after the running one
+                        continue
+                    del self.quick_due[peer]
+                    self.quick_running.add(peer)
+                    task = asyncio.create_task(self.quick_read(peer))
+                    self.quick_reads.add(task)
+                    task.add_done_callback(self.quick_reads.discard)
+                wait = min(self.quick_due.values(), default=now + 3600) - now
+                self.quick_wake.clear()
+                try:
+                    await asyncio.wait_for(self.quick_wake.wait(), max(wait, 0.1))
+                except asyncio.TimeoutError:
+                    pass
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("quick reads")
+                await asyncio.sleep(5)
+
+    async def quick_read(self, peer: int) -> None:
+        """One chat, read on its own. Posts that failed before are left to the
+        full poll (retries and giving up keep its pace); a new failure is
+        retried there too, and the poll tells him if it lasts."""
+        _QUICK.set(True)  # this task's own context
+        try:
+            entity = self.channels.get(peer)
+            if entity is None or not self.audience() or self.owner_blocked:
+                return
+            await asyncio.wait_for(self.poll_channel(peer, entity, quick=True), QUICK_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.warning("quick read of %s failed, the next poll retries it: %r", peer, e)
+        finally:
+            self.quick_running.discard(peer)
+
+    async def poll_channel(self, peer: int, entity, quick: bool = False) -> None:
+        async with self.chat_locks.setdefault(peer, asyncio.Lock()):
+            if quick and peer not in self.channels:
+                return  # removed while it waited
+            await self._poll_channel(peer, entity, quick)
+
+    async def _poll_channel(self, peer: int, entity, quick: bool) -> None:
+        """quick: a read on a new message, outside the full poll, whose
+        counters it leaves alone."""
         last = self.store.last_id(peer)
         async with self.tg_sem:
             if last is None:
@@ -1916,18 +2007,20 @@ class App:
                 if not msgs:
                     latest = await self.user.get_messages(entity, limit=1)
                     self.store.set_last_id(peer, latest[0].id if latest else 0)
-                    self.poll_read_ok += 1
-                    self.poll_read.add(peer)
+                    if not quick:
+                        self.poll_read_ok += 1
+                        self.poll_read.add(peer)
                     return
             else:
                 msgs = [m async for m in self.user.iter_messages(
                     entity, min_id=last, reverse=True, limit=FETCH_LIMIT)]
                 msgs = [m for m in msgs if m.id > last]
         self.progress()
-        self.poll_read_ok += 1
-        self.poll_read.add(peer)
-        if len(msgs) == FETCH_LIMIT:
-            self.poll_backlog = True
+        if not quick:
+            self.poll_read_ok += 1
+            self.poll_read.add(peer)
+            if len(msgs) == FETCH_LIMIT:
+                self.poll_backlog = True
         if not msgs:
             return
         # A full page may end in the middle of an album: leave its tail for
@@ -1946,10 +2039,19 @@ class App:
         # model works. Next time those are skipped as seen.
         error: BaseException | None = None
         failures = 0
+        # A quick read leaves a post that failed before to the full poll: it
+        # holds the cursor, the posts after it are still tried.
+        left = False
+        found = 0  # by the full poll, not held from before
         now = time.time()
         for post in _group(peer, entity, msgs):
             key = (peer, post.msg_ids[0])
             held = self.attempts.get(key)
+            if quick and held is not None:
+                left = True
+                continue
+            if not quick and held is None and not any(self.store.seen(k) for k in _keys(post)):
+                found += 1
             if (post.date is not None and post.date.timestamp() < fresh_after
                     and (held is None or now - held[1] >= MAX_AGE)):
                 # Too old when first seen (the service was off for days), or
@@ -1993,11 +2095,16 @@ class App:
                         continue
                 self.attempts.pop(key, None)
                 self.progress()
-            if error is None:
+            if error is None and not left:
                 self.store.set_last_id(peer, max(post.msg_ids))
+        if found:
+            # Telegram doesn't push every update: what only the poll finds
+            # shows how much the quick reads miss.
+            log.info("poll found %d new posts in %s", found, getattr(entity, "title", peer))
         if error is not None:
             raise error
-        self.store.set_last_id(peer, max(m.id for m in msgs))
+        if not left:
+            self.store.set_last_id(peer, max(m.id for m in msgs))
 
     def give_up(self, key: tuple[int, int], e: BaseException) -> bool:
         """Count a failed attempt; whether to send the post unchecked now.
@@ -2026,70 +2133,92 @@ class App:
     async def handle(self, post: Post) -> None:
         """Classify a post for everyone with a profile and send it to those
         it may fit; raises if it isn't done for someone. Done is per person:
-        the next try only asks for those it isn't done for."""
-        error: BaseException | None = None
-        images: list[bytes] | None = None
-        model_failed = False
+        the next try only asks for those it isn't done for. The model is
+        asked for all profiles at once (time to the first message counts);
+        the sends go one by one."""
+        todo: list[tuple[int, str, list[str]]] = []
         for uid, profile in self.audience():
             keys = [self._seen_prefix(uid) + k for k in _keys(post)]
             if any(k in self.inflight or self.store.seen(k) for k in keys):
                 log.debug("seen, skipped: %s/%s for %s", post.peer, post.msg_ids[0], uid)
                 continue
-            key = (post.peer, post.msg_ids[0], uid)
-            self.inflight.update(keys)
-            try:
-                v = self.verdicts.get(key)
+            todo.append((uid, profile, keys))
+        if not todo:
+            return
+        held = [k for *_, keys in todo for k in keys]
+        self.inflight.update(held)
+        try:
+            error = await self._classify_all(post, todo)
+            for uid, _, keys in todo:
+                v = self.verdicts.get((post.peer, post.msg_ids[0], uid))
                 if v is None:
-                    if self.poll_llm_ok == 0 and self.poll_llm_fail >= LLM_BREAKER:
-                        raise ModelSkipped(f"the model failed {self.poll_llm_fail} times this poll")
-                    if images is None:
-                        images = await self._images(post)
-                    async with self.llm_sem:
+                    continue  # the model failed for them: error is set
+                try:
+                    if v.verdict == "yes" or (v.verdict == "maybe" and self.wants_maybe(uid)):
                         try:
-                            v = await self.llm.classify(profile, post.text, images)
+                            await self.send_hit(post, uid, v.verdict, v.reason)
                         except Exception as e:
-                            # A bad reply is a ValueError, not an OpenAIError:
-                            # poll_once weighs them all. Once per post, not
-                            # per profile (the profiles after it wait for the
-                            # next try): one bad post must not look like a
-                            # model outage, nor trip LLM_BREAKER by itself.
-                            self.poll_llm_fail += 1
-                            self.poll_llm_error = e
-                            self.llm_last_ok = False
-                            model_failed = True
-                            raise
-                    self.poll_llm_ok += 1
-                    self.llm_last_ok = True
-                    self.progress()  # the same-casting check before sending is a model call too
-                    self.store.add_verdict(v.verdict, self._stat_id(uid))
-                    log.info("%s/%s for %s: %s (%s)", getattr(post.entity, "title", post.peer),
-                             post.msg_ids[0], uid, v.verdict, v.reason)
-                    self.verdicts[key] = v
+                            if uid == self.owner or not _lasting_send_error(e):
+                                raise  # his posts wait (e.g. until he unblocks the bot)
+                            # An invited user who can't be reached (blocked the
+                            # bot, account gone) doesn't hold the chat up.
+                            log.info("user %s can't be reached (%r): post %s/%s dropped for them",
+                                     uid, e, post.peer, post.msg_ids[0])
+                    self._done(post, uid, keys)
+                    self.handled_at = time.time()
+                except (errors.FloodWaitError, errors.UnauthorizedError):
+                    raise
+                except Exception as e:
+                    error = error or e
+                finally:
+                    self.progress()
+            if error is not None:
+                raise error
+        finally:
+            self.inflight.difference_update(held)
 
-                if v.verdict == "yes" or (v.verdict == "maybe" and self.wants_maybe(uid)):
-                    try:
-                        await self.send_hit(post, uid, v.verdict, v.reason)
-                    except Exception as e:
-                        if uid == self.owner or not _lasting_send_error(e):
-                            raise  # his posts wait (e.g. until he unblocks the bot)
-                        # An invited user who can't be reached (blocked the
-                        # bot, account gone) doesn't hold the chat up.
-                        log.info("user %s can't be reached (%r): post %s/%s dropped for them",
-                                 uid, e, post.peer, post.msg_ids[0])
-                self._done(post, uid, keys)
-                self.handled_at = time.time()
-            except (errors.FloodWaitError, errors.UnauthorizedError):
-                raise
-            except Exception as e:
-                error = error or e
-                if model_failed or isinstance(e, ModelSkipped):
-                    break
-            finally:
-                self.inflight.difference_update(keys)
-                # Model calls per profile: the watchdog's budget is per call.
-                self.progress()
-        if error is not None:
-            raise error
+    async def _classify_all(self, post: Post, todo: list[tuple[int, str, list[str]]]) -> BaseException | None:
+        """Verdicts for those of todo without one, at once; the first error, if any."""
+        need = [(uid, profile) for uid, profile, _ in todo
+                if (post.peer, post.msg_ids[0], uid) not in self.verdicts]
+        if not need:
+            return None
+        # The breaker and the failure counts are the full poll's: quick reads
+        # take nearly every new post, the poll mostly retries held ones, so
+        # a few bad posts there must not stop quick reads till the next
+        # poll, and a quick read's failure isn't the poll's evidence.
+        quick = _QUICK.get()
+        if not quick and self.poll_llm_ok == 0 and self.poll_llm_fail >= LLM_BREAKER:
+            return ModelSkipped(f"the model failed {self.poll_llm_fail} times this poll")
+        images = await self._images(post)
+
+        async def one(uid: int, profile: str) -> None:
+            async with self.llm_sem:
+                v = await self.llm.classify(profile, post.text, images)
+            self.progress()  # a model call may take minutes: not a hang
+            self.store.add_verdict(v.verdict, self._stat_id(uid))
+            log.info("%s/%s for %s: %s (%s)", getattr(post.entity, "title", post.peer),
+                     post.msg_ids[0], uid, v.verdict, v.reason)
+            self.verdicts[(post.peer, post.msg_ids[0], uid)] = v
+
+        results = await asyncio.gather(*(one(uid, p) for uid, p in need), return_exceptions=True)
+        for r in results:
+            if isinstance(r, BaseException) and not isinstance(r, Exception):
+                raise r  # a cancel, not a model failure
+        failed = [r for r in results if isinstance(r, Exception)]
+        self.poll_llm_ok += len(results) - len(failed)
+        if not failed:
+            self.llm_last_ok = True
+            return None
+        if quick:
+            return failed[0]
+        # A bad reply is a ValueError, not an OpenAIError: poll_once weighs
+        # them all. Once per post, not per profile: one bad post must not
+        # look like a model outage, nor trip LLM_BREAKER by itself.
+        self.poll_llm_fail += 1
+        self.poll_llm_error = failed[0]
+        self.llm_last_ok = False
+        return failed[0]
 
     async def _images(self, post: Post) -> list[bytes]:
         """Photos only, at most ~1 MB each; videos and files are never downloaded."""
