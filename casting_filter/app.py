@@ -73,6 +73,8 @@ REPLACE_MAX = 47 * 3600  # s
 MAX_REASON = 500  # chars of the model's reason; a message may have 4096
 AUTH_CHECK_TIMEOUT = 15  # s; /start and /status don't wait longer
 NOTIFY_TIMEOUT = 60  # s; a message to the owner that takes longer counts as not sent
+PROBE_TIMEOUT = 15  # s; the bot not reaching Telegram within this holds a warning back
+PROBE_STALE = 600  # s; a check still pending this long is replaced by a new one
 TG_CONCURRENCY = 3  # parallel history requests
 LLM_CONCURRENCY = 4
 # Failed classifications in a poll with none good, after which the model
@@ -532,6 +534,9 @@ class App:
         self.trouble_lock = asyncio.Lock()
         # Messages to the owner still on their way, by key (see notify).
         self.sending: dict[str, asyncio.Future] = {}
+        # The last check whether the bot reaches Telegram (see bot_reachable).
+        self.probe: asyncio.Future | None = None
+        self.probe_at = 0.0  # monotonic
         # This poll's classifications: tell a model outage from a bad post.
         self.poll_llm_ok = 0
         self.poll_llm_fail = 0
@@ -744,8 +749,7 @@ class App:
             if old is not None and self._went_out(f"recovered:{old}"):
                 # "All works again" is on its way, late: that episode is
                 # over, this is a new one, told anew.
-                self.store.delete("trouble_since")
-                self.store.delete("trouble_told")
+                self._clear_trouble()
             start = self.record_trouble(detail, since if since is not None else time.time())
             self.failed_channels = channels or {}
             now = time.time()
@@ -771,6 +775,14 @@ class App:
                     + "\n\nДля того, кто держит сервер: "
                     + (_channel_details(fresh) if fresh else detail)
                 )
+            if key not in self.sending and not await self.bot_reachable():
+                # No way to him now (no internet, say). Sent anyway, it would
+                # wait in Telethon's queue and arrive with the connection,
+                # maybe after the trouble is over: an alarm for nothing. The
+                # next call tries again; if it's over by then, poll_ok says
+                # so in the past tense.
+                self.store.set("trouble_missed", "1")
+                return
             # A message still on its way (see notify) is waited for, not
             # rewritten: what counts as told is the channels it names.
             if key not in self.sending:
@@ -790,43 +802,51 @@ class App:
             start = self.store.get("trouble_since")
             if start is None:
                 return
-            late = {k: f for k, f in self.sending.items() if k.startswith(f"trouble:{start}:")}
-            if late and not self._told() and await self._past_tense(late, float(start)):
-                self.store.delete("trouble_since")
-                self.store.delete("trouble_told")
-                return
             # A trouble message that went out late, or is still on its way
             # (sent once the connection was back), was told all the same.
             told = self._went_out(f"trouble:{start}:") or bool(self._told())
-            if told and not await self.tell(f"recovered:{start}", RECOVERED):
-                return
-            self.store.delete("trouble_since")
-            self.store.delete("trouble_told")
+            if told:
+                if not await self.tell(f"recovered:{start}", RECOVERED):
+                    return
+            elif self.store.get("trouble_missed"):
+                # He was due a warning, but the bot couldn't reach Telegram
+                # while the trouble lasted: one message, in the past tense.
+                text = (f"Был сбой: примерно {_ago(time.time() - float(start))} не все посты проверялись, "
+                        "а написать тебе об этом не получалось: не было связи с Telegram. Сейчас всё "
+                        "снова работает, отложенные посты проверяю.")
+                if not await self.tell(f"recovered:{start}", text):
+                    return
+            self._clear_trouble()
 
-    async def _past_tense(self, late: dict[str, asyncio.Future], start: float) -> bool:
-        """Nothing reached him while the trouble lasted (no internet, say):
-        the messages about it arrive only now, when it is over. Each is
-        rewritten as over, instead of an alarm plus "all works again".
-        Whether that was done; if not, he is told the usual way."""
-        text = (f"Был сбой: примерно {_ago(time.time() - start)} я не проверял посты, и написать тебе "
-                "об этом тоже не получалось. Сейчас всё снова работает, отложенные посты проверяю.")
-        edited = 0
-        for key, send in late.items():
-            try:
-                msg = await asyncio.wait_for(asyncio.shield(send), NOTIFY_TIMEOUT)
-            except asyncio.TimeoutError:
-                return False  # still not out
-            except Exception:
-                self.sending.pop(key, None)  # never went out
-                continue
-            try:
-                await asyncio.wait_for(self.bot.edit_message(self.owner, msg, text), NOTIFY_TIMEOUT)
-            except Exception as e:
-                log.warning("rewriting the late trouble message %s: %r", key, e)
+    def _clear_trouble(self) -> None:
+        self.store.delete("trouble_since")
+        self.store.delete("trouble_told")
+        self.store.delete("trouble_missed")
+
+    async def bot_reachable(self) -> bool:
+        """Whether the bot gets through to Telegram right now, by a cheap
+        request. One still on its way (the connection is down) is a no at
+        once, so they don't pile up in Telethon's queue."""
+        if self.probe is not None and not self.probe.done():
+            if time.monotonic() - self.probe_at < PROBE_STALE:
                 return False
-            self.sending.pop(key, None)
-            edited += 1
-        return edited > 0
+            # Should a request ever get lost in Telethon, a probe that never
+            # ends must not hold every warning back for good.
+            log.warning("the bot's check of Telegram has hung for %s: starting a new one",
+                        _ago(time.monotonic() - self.probe_at))
+        self.probe = asyncio.ensure_future(self.bot(functions.updates.GetStateRequest()))
+        self.probe.add_done_callback(lambda t: t.cancelled() or t.exception())
+        self.probe_at = time.monotonic()
+        try:
+            await asyncio.wait_for(asyncio.shield(self.probe), PROBE_TIMEOUT)
+        except asyncio.CancelledError:
+            if not self.probe.cancelled():
+                raise  # the caller is being cancelled
+            return False  # Telethon dropped it (a disconnect)
+        except Exception as e:
+            log.info("the bot can't reach Telegram right now: %r", e)
+            return False
+        return True
 
     async def tell_gone(self) -> None:
         """Chats of the list the account is no longer in. The other chats are
@@ -1452,10 +1472,13 @@ class App:
             raise
         except errors.RPCError as e:
             log.warning("folder link %s: %r", slug, e)
-            if getattr(e, "message", "") in ("INVITE_SLUG_EXPIRED", "INVITE_SLUG_INVALID", "INVITE_SLUG_EMPTY"):
-                # Revoked or deleted by whoever made it: no use retrying it.
-                r.problems.append(f"{shown}: эта ссылка на папку больше не действует (её удалили или "
-                                  "пересоздали). Создай новую: папка → «Поделиться папкой» → "
+            # Telethon has no class for these yet: by the raw code, or by the
+            # class name if a later version adds one.
+            if (getattr(e, "message", None) in ("INVITE_SLUG_EXPIRED", "INVITE_SLUG_INVALID")
+                    or type(e).__name__ in ("InviteSlugExpiredError", "InviteSlugInvalidError")):
+                # Revoked, deleted or mistyped: no use retrying it.
+                r.problems.append(f"{shown}: эта ссылка на папку не действует (её удалили, пересоздали "
+                                  "или в ней опечатка). Создай новую: папка → «Поделиться папкой» → "
                                   "«Создать ссылку», и пришли её.")
             else:
                 r.problems.append(f"{shown}: папка не открывается. Создай новую ссылку на неё и пришли "
