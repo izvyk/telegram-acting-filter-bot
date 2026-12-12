@@ -1026,18 +1026,24 @@ class App:
             raise SystemExit(1)  # systemd restarts the service
 
     async def _start_apply(self) -> None:
-        try:
-            await asyncio.wait_for(self.apply.start(), APPLY_START_TIMEOUT)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            # The castings matter more: they go on without it.
-            log.error("the application bot didn't start, going on without it: %r", e)
-            apply, self.apply = self.apply, None
+        """Until it's up: a slow network at boot must not leave it off for
+        days. Meanwhile a tap on "📝 Заявка" hears it isn't answering now."""
+        delay = APPLY_START_TIMEOUT
+        while True:
             try:
-                await asyncio.wait_for(apply.stop(), NOTIFY_TIMEOUT)
-            except Exception:
-                pass
+                await asyncio.wait_for(self.apply.start(), APPLY_START_TIMEOUT)
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                # The castings go on without it.
+                log.error("the application bot didn't start (%r), trying again in %s", e, _ago(delay))
+                try:
+                    await asyncio.wait_for(self.apply.stop(), NOTIFY_TIMEOUT)
+                except Exception:
+                    pass
+            await asyncio.sleep(delay)
+            delay = min(delay * 2, 3600)
 
     def stop(self) -> None:
         log.info("stopping")

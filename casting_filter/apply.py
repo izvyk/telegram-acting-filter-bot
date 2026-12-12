@@ -56,7 +56,6 @@ FILTER_MARKS = ("✅ Подходит", "🤔 Возможно подходит"
 ALBUM_COLLECT = 2  # s; the parts of a forwarded album arrive one by one
 ALBUM_SPAN = 10  # messages around a post searched for the rest of its album
 READ_TIMEOUT = 60  # s; reading a post through the reader account
-START_TIMEOUT = 60  # s; the bot's start, which must not hold up the castings
 CHUNK = 3800  # chars per message: Telegram takes 4096
 
 MARKS = {"check": "⚠️", "unknown": "❓", "self": "❓"}
@@ -69,9 +68,10 @@ TEXT_ONLY = ("⚠️ Картинки модель не приняла, пишу
 NOT_OPENED = ("Не смог открыть пост по ссылке: я читаю только чаты из списка "
               "кастингов. Перешли сюда сам пост.")
 
-# Facts an answer must not have unless the form has them: numbers, links,
-# @handles, e-mails (see guard).
-FACT = re.compile(r"\S+@\S+\.\w+|https?://\S+|@\w{4,}|\d+(?:[.,]\d+)?")
+# Facts an answer must not have unless the form (or the post) has them:
+# numbers, links, @handles, e-mails (see guard).
+FACT = re.compile(r"\S+@\S+\.\w+|https?://\S+|@\w{4,}|(?<!\d)\d+(?:[.,]\d+)?(?!\d)")
+NUMBER = re.compile(r"(?<!\d)\d+(?:[.,]\d+)?(?!\d)")
 
 
 @dataclass
@@ -100,21 +100,42 @@ def guard(d: Draft, anketa: str, post: str) -> Draft:
     """A check on the model: an answer marked certain that has a number, a
     link, an @handle or an e-mail that neither the form nor the post has
     (the post's own item numbers and dates may be quoted) becomes one to check."""
+    numbers = set(NUMBER.findall(anketa)) | set(NUMBER.findall(post))
+
+    def known(fact: str) -> bool:
+        fact = fact.rstrip(".,;:!?)»\"'")  # a link ending a sentence or a list
+        if NUMBER.fullmatch(fact):
+            return fact in numbers  # whole numbers: "25" isn't in "2025"
+        return fact in anketa or fact in post
+
     for it in d.items:
         if it.status not in ("ok", "check"):
             continue
-        alien = [f for f in FACT.findall(it.answer) if f not in anketa and f not in post]
+        alien = [f.rstrip(".,;:!?)»\"'") for f in FACT.findall(it.answer) if not known(f)]
         if alien:
             it.status = "check"
             it.note = (it.note + "; " if it.note else "") + "в анкете нет: " + ", ".join(dict.fromkeys(alien))
     return d
 
 
+def _size(text: str) -> int:
+    """Length as Telegram counts it: UTF-16 units (an emoji is two)."""
+    return len(text.encode("utf-16-le")) // 2
+
+
 def _chunks(lines: list[str], wrap) -> list[str]:
-    out, cur = [], []
+    pieces = []
     for line in lines:
-        line = line[:CHUNK]
-        if cur and len("\n".join(cur + [line])) > CHUNK:
+        # A line too long for one message (a form in one paragraph) is cut
+        # into pieces, never shortened.
+        while _size(line) > CHUNK:
+            cut = CHUNK // 2  # surely under the limit in UTF-16 units
+            pieces.append(line[:cut])
+            line = line[cut:]
+        pieces.append(line)
+    out, cur = [], []
+    for line in pieces:
+        if cur and _size("\n".join(cur + [line])) > CHUNK:
             out.append(wrap("\n".join(cur)))
             cur = []
         cur.append(line)
@@ -150,7 +171,7 @@ def render(d: Draft, warnings: list[str]) -> list[str]:
             notes.append(f"{mark} {i} — {NOTES[it.status]}" + (f": {it.note}" if it.note else ""))
     one = "\n\n".join(filter(None, ["\n".join(head), "<pre>" + html.escape("\n".join(lines)) + "</pre>",
                                     html.escape("\n".join(notes))]))
-    if len(one) <= CHUNK:
+    if _size(one) <= CHUNK:
         return [one]
     return [*_chunks(head, lambda t: t), *pre_chunks("\n".join(lines)),
             *_chunks([html.escape(n) for n in notes], lambda t: t)]
@@ -164,6 +185,10 @@ class ApplyBot:
         self.client = TelegramClient(
             QuietSession(str(cfg.state_dir / "apply_bot")), cfg.api_id, cfg.api_hash,
             catch_up=True, **RECONNECT,
+        )
+        # Once: start() may be tried again after a failure.
+        self.client.add_event_handler(
+            self.on_message, events.NewMessage(incoming=True, func=lambda e: e.is_private)
         )
         # Few requests and the text matters: the main model, thinking harder
         # (unless the provider takes no effort at all). Its own key, if
@@ -179,9 +204,6 @@ class ApplyBot:
         return f"@{self.name}" if self.name else "второй бот"
 
     async def start(self) -> None:
-        self.client.add_event_handler(
-            self.on_message, events.NewMessage(incoming=True, func=lambda e: e.is_private)
-        )
         await self.client.start(bot_token=self.token)
         me = await self.client.get_me()
         self.name = me.username
@@ -285,12 +307,19 @@ class ApplyBot:
         key = (uid, peer, msg_id)
         if key in self.busy:
             return None  # a second tap while it's being written
+        self.busy.add(key)  # before any await: a quick second tap sees it
+        try:
+            return await self._from_button(uid, peer, msg_id)
+        finally:
+            self.busy.discard(key)
+
+    async def _from_button(self, uid: int, peer: int, msg_id: int) -> str | None:
         try:
             if not self.anketa(uid):
                 await self.send(uid, "Сначала пришли анкету, потом снова нажми «📝 Заявка».\n\n"
                                 + ANKETA_HOWTO, parse_mode=None)
                 return None
-            note = await self.send(uid, "✍️ Пишу заявку…")
+            note = await asyncio.wait_for(self.send(uid, "✍️ Пишу заявку…"), READ_TIMEOUT)
         except (errors.FloodWaitError, ConnectionError, OSError, asyncio.TimeoutError) as e:
             log.info("application bot can't write to %s now: %s", uid, type(e).__name__)
             return "down"
@@ -299,15 +328,12 @@ class ApplyBot:
             # Telegram refuses (PeerIdInvalid, UserIdInvalid, blocked).
             log.info("application bot can't write to %s: %s", uid, type(e).__name__)
             return "start"
-        self.busy.add(key)
         try:
             got = await self.read(peer, None, msg_id)
             src = got or Source(failed="Не смог открыть этот пост. Перешли его мне сам.")
             await self.write(uid, src, note)
         except Exception as e:
             await self.failed(uid, note, e)
-        finally:
-            self.busy.discard(key)
         return None
 
     async def failed(self, uid: int, note, e: BaseException) -> None:
@@ -367,6 +393,10 @@ class ApplyBot:
             for url in hidden:
                 if (m := POST_LINK.search(url)) and (got := await self.read_link(m)):
                     return got
+            if text.startswith("⚠️ Не смог проверить"):
+                # That message has no excerpt at all.
+                return Source(failed="Не смог открыть этот пост, а в моём сообщении его текста нет. "
+                                     "Перешли сюда сам пост.")
             return Source(with_links(msgs), await self.photos(msgs, self.client), warning=CUT)
         if len(msgs) == 1 and (m := POST_LINK.fullmatch(text)):
             return await self.read_link(m) or Source(failed=NOT_OPENED)
@@ -400,7 +430,7 @@ class ApplyBot:
                 msgs = [m]
                 if m.grouped_id:
                     around = await user.get_messages(
-                        entity, ids=list(range(msg_id - ALBUM_SPAN, msg_id + ALBUM_SPAN + 1)))
+                        entity, ids=list(range(max(1, msg_id - ALBUM_SPAN), msg_id + ALBUM_SPAN + 1)))
                     msgs = sorted((x for x in around if x is not None and x.grouped_id == m.grouped_id),
                                   key=lambda x: x.id)
                 return Source(with_links(msgs), await self.photos(msgs, user))

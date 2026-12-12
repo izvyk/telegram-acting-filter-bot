@@ -157,6 +157,8 @@ def _str(v) -> str:
         return ""
     if isinstance(v, list):
         return "; ".join(_str(x) for x in v if _str(x))
+    if isinstance(v, dict):
+        return "; ".join(f"{k}: {_str(x)}" for k, x in v.items() if _str(x))
     return str(v).strip()
 
 
@@ -164,9 +166,15 @@ def _str(v) -> str:
 NOTHING = {"null", "none", "нет", "не указано", "не указан", "-", "—", "n/a"}
 
 
+def _said(s: str) -> bool:
+    """Whether a value says something, not just "not said"."""
+    low = s.lower().strip(" .")
+    return bool(low) and low not in NOTHING and not low.startswith(("не указ", "не сказано"))
+
+
 def _maybe(v) -> str | None:
     s = _str(v)
-    return None if s.lower() in NOTHING else s or None
+    return s if _said(s) else None
 
 
 def _draft(raw: str) -> Draft:
@@ -182,8 +190,9 @@ def _draft(raw: str) -> Draft:
         note = _str(it.get("note"))
         if status in ("unknown", "self"):
             answer = ""
-        elif not answer:
-            status = "unknown"
+        elif not answer or (not _said(answer) and answer.lower().strip(" .") != "нет"):
+            # "null", "не указано": nothing from the form. ("нет" may be one.)
+            answer, status = "", "unknown"
         elif status == "ok" and note:
             status = "check"  # a remark means some doubt: it's shown, not dropped
         items.append(DraftItem(_str(it.get("ask")) or "Пункт", answer, status, note))
