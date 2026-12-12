@@ -78,6 +78,8 @@ class Verdict:
     reason: str
     # Tokens the request took (prompt, completion), if the gateway said.
     usage: tuple[int, int] | None = None
+    # The images were refused, so the model judged the text alone.
+    text_only: bool = False
 
 
 def _parse(raw: str) -> Verdict:
@@ -101,14 +103,14 @@ def _json(raw: str) -> dict:
 
 class Classifier:
     def __init__(self, cfg: Config, model: str | None = None, api_key: str | None = None,
-                 effort: str | None = None):
+                 effort: str | None = None, timeout: float = 180, retries: int = 2):
         """model, api_key, effort: instead of the configured ones (a shadow model)."""
         self.cfg = cfg
         self.model = model or cfg.llm_model
         self.effort = cfg.llm_reasoning_effort if effort is None else effort
         self.client = AsyncOpenAI(
             # A stuck request would hold up the whole poll: fail it and retry next poll.
-            base_url=cfg.llm_base_url, api_key=api_key or cfg.llm_api_key, timeout=180, max_retries=2
+            base_url=cfg.llm_base_url, api_key=api_key or cfg.llm_api_key, timeout=timeout, max_retries=retries
         )
 
     async def classify(self, profile: str, text: str, images: list[bytes]) -> Verdict:
@@ -118,8 +120,10 @@ class Classifier:
             if not images:
                 raise
             # The gateway may not take these images: the text alone beats nothing.
-            log.warning("request with images rejected, retrying with text only")
-            return await self._ask(profile, text, [])
+            log.warning("%s rejected the request with images, retrying with text only", self.model)
+            v = await self._ask(profile, text, [])
+            v.text_only = True
+            return v
 
     async def same_as(self, text: str, recent: list[str]) -> tuple[int | None, bool]:
         """Whether a post is the same casting as one of recent ones: its

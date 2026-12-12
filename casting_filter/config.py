@@ -23,7 +23,9 @@ def _shadow() -> tuple[tuple[str, str, str], ...]:
     out = []
     for i, item in enumerate(models):
         model, _, effort = item.partition("@")
-        effort = main_effort if not effort else "" if effort == "none" else effort
+        if not model:
+            continue
+        effort = main_effort if not effort else "" if effort.lower() == "none" else effort
         out.append((model, effort, keys[i] if i < len(keys) else _req("LLM_API_KEY")))
     return tuple(out)
 

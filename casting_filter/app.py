@@ -90,6 +90,11 @@ PROBE_STALE = 600  # s; a check still pending this long is replaced by a new one
 TG_CONCURRENCY = 3  # parallel history requests
 LLM_CONCURRENCY = 6
 SHADOW_CONCURRENCY = 4  # shadow model requests at once, all models together
+# Shadow requests waiting at most; past it new ones are skipped, so a shadow
+# model that hangs can't pile them up in memory. Each fails after
+# SHADOW_TIMEOUT, not retried.
+SHADOW_BACKLOG = 200
+SHADOW_TIMEOUT = 90  # s
 # Failed classifications in a poll with none good, after which the model
 # isn't asked again until the next poll: a model that hangs (~9 min a
 # request) would otherwise hold the poll, and his warning, for an hour.
@@ -504,7 +509,9 @@ class App:
         # Models tried alongside for comparison (LLM_SHADOW_MODELS): their
         # verdicts only go to the log. In the background, a few at a time:
         # they never hold up a post or count as the model's failures.
-        self.shadows = [Classifier(cfg, model, key, effort) for model, effort, key in cfg.llm_shadow]
+        self.shadows = [Classifier(cfg, model, key, effort, timeout=SHADOW_TIMEOUT, retries=0)
+                        for model, effort, key in cfg.llm_shadow]
+        self.shadow_skipped = 0
         self.shadow_sem = asyncio.Semaphore(SHADOW_CONCURRENCY)
         self.shadow_tasks: set[asyncio.Task] = set()
         # catch_up: the owner's messages sent while the service was down
@@ -2213,6 +2220,11 @@ class App:
                      post.msg_ids[0], uid, v.verdict, v.reason, _tokens(v))
             self.verdicts[(post.peer, post.msg_ids[0], uid)] = v
             for shadow in self.shadows:
+                if len(self.shadow_tasks) >= SHADOW_BACKLOG:
+                    self.shadow_skipped += 1
+                    if self.shadow_skipped % 100 == 1:
+                        log.warning("shadow models fall behind: %d skipped so far", self.shadow_skipped)
+                    continue
                 task = asyncio.create_task(self._shadow(shadow, post, uid, profile, images, v.verdict))
                 self.shadow_tasks.add(task)
                 task.add_done_callback(self.shadow_tasks.discard)
@@ -2248,9 +2260,9 @@ class App:
             log.info("shadow %s %s/%s for %s: failed (main %s): %r",
                      shadow.model, post.peer, post.msg_ids[0], uid, main, e)
             return
-        log.info("shadow %s %s/%s for %s: %s (main %s%s) [%s] %s", shadow.model, post.peer,
+        log.info("shadow %s %s/%s for %s: %s (main %s%s) [%s]%s %s", shadow.model, post.peer,
                  post.msg_ids[0], uid, v.verdict, main, "" if v.verdict == main else ", DIFFERS",
-                 _tokens(v), v.reason)
+                 _tokens(v), " text-only" if v.text_only else "", v.reason)
 
     async def _images(self, post: Post) -> list[bytes]:
         """Photos only, at most ~1 MB each; videos and files are never downloaded."""
