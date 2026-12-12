@@ -89,6 +89,7 @@ PROBE_TIMEOUT = 15  # s; the bot not reaching Telegram within this holds a warni
 PROBE_STALE = 600  # s; a check still pending this long is replaced by a new one
 TG_CONCURRENCY = 3  # parallel history requests
 LLM_CONCURRENCY = 6
+SHADOW_CONCURRENCY = 4  # shadow model requests at once, all models together
 # Failed classifications in a poll with none good, after which the model
 # isn't asked again until the next poll: a model that hangs (~9 min a
 # request) would otherwise hold the poll, and his warning, for an hour.
@@ -480,6 +481,11 @@ def _per_post_error(e: BaseException) -> bool:
     return True
 
 
+def _tokens(v) -> str:
+    """A verdict's tokens for the log: "in/out", to compare models' cost."""
+    return f"{v.usage[0]}/{v.usage[1]}" if v.usage else "?"
+
+
 def _lasting_send_error(e: BaseException) -> bool:
     """Whether a message to someone failed for good (blocked bot, account
     gone, unknown user) rather than for now (network, flood wait, timeout)."""
@@ -495,6 +501,12 @@ class App:
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self.store = Store(cfg.state_dir / "state.db")
         self.llm = Classifier(cfg)
+        # Models tried alongside for comparison (LLM_SHADOW_MODELS): their
+        # verdicts only go to the log. In the background, a few at a time:
+        # they never hold up a post or count as the model's failures.
+        self.shadows = [Classifier(cfg, model, key, effort) for model, effort, key in cfg.llm_shadow]
+        self.shadow_sem = asyncio.Semaphore(SHADOW_CONCURRENCY)
+        self.shadow_tasks: set[asyncio.Task] = set()
         # catch_up: the owner's messages sent while the service was down
         # (deploy, reboot, login) are handled after the start, not dropped.
         self.bot = TelegramClient(
@@ -970,8 +982,8 @@ class App:
                     raise
         finally:
             self.stopping = True
-            tasks = [t for t in (self.poller, self.watchdog_task, self.quick_task, *self.quick_reads)
-                     if t is not None]
+            tasks = [t for t in (self.poller, self.watchdog_task, self.quick_task, *self.quick_reads,
+                                 *self.shadow_tasks) if t is not None]
             for t in tasks:
                 t.cancel()
             for t in tasks:
@@ -2197,9 +2209,13 @@ class App:
                 v = await self.llm.classify(profile, post.text, images)
             self.progress()  # a model call may take minutes: not a hang
             self.store.add_verdict(v.verdict, self._stat_id(uid))
-            log.info("%s/%s for %s: %s (%s)", getattr(post.entity, "title", post.peer),
-                     post.msg_ids[0], uid, v.verdict, v.reason)
+            log.info("%s/%s for %s: %s (%s) [%s]", getattr(post.entity, "title", post.peer),
+                     post.msg_ids[0], uid, v.verdict, v.reason, _tokens(v))
             self.verdicts[(post.peer, post.msg_ids[0], uid)] = v
+            for shadow in self.shadows:
+                task = asyncio.create_task(self._shadow(shadow, post, uid, profile, images, v.verdict))
+                self.shadow_tasks.add(task)
+                task.add_done_callback(self.shadow_tasks.discard)
 
         results = await asyncio.gather(*(one(uid, p) for uid, p in need), return_exceptions=True)
         for r in results:
@@ -2219,6 +2235,22 @@ class App:
         self.poll_llm_error = failed[0]
         self.llm_last_ok = False
         return failed[0]
+
+    async def _shadow(self, shadow: Classifier, post: Post, uid: int, profile: str,
+                      images: list[bytes], main: str) -> None:
+        """A comparison model's verdict on the same request, to the log only."""
+        try:
+            async with self.shadow_sem:
+                v = await shadow.classify(profile, post.text, images)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            log.info("shadow %s %s/%s for %s: failed (main %s): %r",
+                     shadow.model, post.peer, post.msg_ids[0], uid, main, e)
+            return
+        log.info("shadow %s %s/%s for %s: %s (main %s%s) [%s] %s", shadow.model, post.peer,
+                 post.msg_ids[0], uid, v.verdict, main, "" if v.verdict == main else ", DIFFERS",
+                 _tokens(v), v.reason)
 
     async def _images(self, post: Post) -> list[bytes]:
         """Photos only, at most ~1 MB each; videos and files are never downloaded."""

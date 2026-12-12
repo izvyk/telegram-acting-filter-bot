@@ -80,4 +80,6 @@ services.casting-filter = {
 
 Модель по умолчанию `meta/muse-spark-1.3-contributor` через Haimaker с `reasoning_effort=max`. Вместо неё подойдёт любая OpenAI-совместимая, она задаётся через `settings` (`LLM_BASE_URL`, `LLM_MODEL`, `LLM_REASONING_EFFORT`). При смене провайдера нужно поправить разрешённые адреса в `module.nix`.
 
+Для сравнения моделей есть теневой режим: `LLM_SHADOW_MODELS="qwen/qwen3.7-flash@low mistralai/mistral-small-3.2-24b-instruct@none"` (после `@` уровень reasoning, `none` — не передавать). Каждый пост, кроме основной модели, проверяют и эти. Их решения только пишутся в лог (`shadow … DIFFERS`, если не совпало с основной), вместе с токенами запроса. `LLM_SHADOW_KEYS` — ключи для них в том же порядке, чтобы расход каждой был виден в кабинете отдельно; без него используется основной ключ.
+
 Локальный запуск: `nix develop`, затем задать переменные `TG_API_ID`, `TG_API_HASH`, `BOT_TOKEN`, `LLM_API_KEY` и `OWNER_ID`, войти командой `python -m casting_filter.app login` и запустить `python -m casting_filter.app`. Состояние сохраняется в `./state`.

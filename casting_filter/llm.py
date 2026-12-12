@@ -76,6 +76,8 @@ SAME_PROMPT = """\
 class Verdict:
     verdict: str
     reason: str
+    # Tokens the request took (prompt, completion), if the gateway said.
+    usage: tuple[int, int] | None = None
 
 
 def _parse(raw: str) -> Verdict:
@@ -98,11 +100,15 @@ def _json(raw: str) -> dict:
 
 
 class Classifier:
-    def __init__(self, cfg: Config):
+    def __init__(self, cfg: Config, model: str | None = None, api_key: str | None = None,
+                 effort: str | None = None):
+        """model, api_key, effort: instead of the configured ones (a shadow model)."""
         self.cfg = cfg
+        self.model = model or cfg.llm_model
+        self.effort = cfg.llm_reasoning_effort if effort is None else effort
         self.client = AsyncOpenAI(
             # A stuck request would hold up the whole poll: fail it and retry next poll.
-            base_url=cfg.llm_base_url, api_key=cfg.llm_api_key, timeout=180, max_retries=2
+            base_url=cfg.llm_base_url, api_key=api_key or cfg.llm_api_key, timeout=180, max_retries=2
         )
 
     async def classify(self, profile: str, text: str, images: list[bytes]) -> Verdict:
@@ -122,7 +128,7 @@ class Classifier:
         clean = [re.sub(r"</?post\b", "post", t, flags=re.I) for t in recent]
         listed = "\n\n".join(f'<post id="{i}">\n{t}\n</post>' for i, t in enumerate(clean, 1))
         resp = await self.client.chat.completions.create(
-            model=self.cfg.llm_model,
+            model=self.model,
             messages=[
                 {"role": "system", "content": SAME_PROMPT.format(recent=listed)},
                 {"role": "user", "content": text},
@@ -142,9 +148,9 @@ class Classifier:
 
     def _extra(self) -> dict:
         extra = {}
-        if self.cfg.llm_reasoning_effort:
+        if self.effort:
             # Through extra_body so it doesn't depend on the openai package version.
-            extra["reasoning_effort"] = self.cfg.llm_reasoning_effort
+            extra["reasoning_effort"] = self.effort
         return extra
 
     async def _ask(self, profile: str, text: str, images: list[bytes]) -> Verdict:
@@ -155,7 +161,7 @@ class Classifier:
 
         system = SYSTEM_PROMPT.format(profile=profile, today=dt.date.today().strftime("%d.%m.%Y"))
         resp = await self.client.chat.completions.create(
-            model=self.cfg.llm_model,
+            model=self.model,
             messages=[
                 {"role": "system", "content": system},
                 {"role": "user", "content": content},
@@ -164,4 +170,7 @@ class Classifier:
         )
         if not resp.choices:
             raise ValueError(f"model reply without choices: {resp!r:.300}")
-        return _parse(resp.choices[0].message.content or "")
+        v = _parse(resp.choices[0].message.content or "")
+        if (u := getattr(resp, "usage", None)) is not None:
+            v.usage = (getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0)
+        return v

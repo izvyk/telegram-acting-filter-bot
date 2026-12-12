@@ -12,6 +12,22 @@ def _req(name: str) -> str:
     return value
 
 
+def _shadow() -> tuple[tuple[str, str, str], ...]:
+    """LLM_SHADOW_MODELS: "model[@effort] ..." (effort "none": don't send it;
+    no @: the main one). LLM_SHADOW_KEYS: their API keys in the same order,
+    one per model so each shows on its own in the gateway's usage; missing
+    ones use LLM_API_KEY."""
+    models = os.environ.get("LLM_SHADOW_MODELS", "").replace(",", " ").split()
+    keys = os.environ.get("LLM_SHADOW_KEYS", "").replace(",", " ").split()
+    main_effort = os.environ.get("LLM_REASONING_EFFORT", "max").strip()
+    out = []
+    for i, item in enumerate(models):
+        model, _, effort = item.partition("@")
+        effort = main_effort if not effort else "" if effort == "none" else effort
+        out.append((model, effort, keys[i] if i < len(keys) else _req("LLM_API_KEY")))
+    return tuple(out)
+
+
 @dataclass(frozen=True)
 class Config:
     # Secrets (EnvironmentFile).
@@ -28,6 +44,9 @@ class Config:
     llm_model: str
     # Sent as `reasoning_effort`; empty = don't send it.
     llm_reasoning_effort: str
+    # Models tried alongside on every post, for comparison only: their
+    # verdicts are logged, never acted on. (model, reasoning effort, API key)
+    llm_shadow: tuple[tuple[str, str, str], ...]
 
     state_dir: Path
 
@@ -44,5 +63,6 @@ class Config:
             llm_base_url=os.environ.get("LLM_BASE_URL", "https://api.haimaker.ai/v1"),
             llm_model=os.environ.get("LLM_MODEL", "meta/muse-spark-1.3-contributor"),
             llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "max").strip(),
+            llm_shadow=_shadow(),
             state_dir=Path(state),
         )
