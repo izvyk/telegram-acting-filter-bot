@@ -61,10 +61,10 @@ MAX_PHOTO_BYTES = 1_000_000  # the largest JPEG size of a photo we download
 EXCERPT = 900  # chars of the post quoted in the bot's message
 # A casting sent within this long, among the last SAME_RECENT sent to a
 # person, isn't sent again: the model is asked if a new hit is one of them.
-# Copies come in a batch, one after another: the last one is enough, and
-# keeps the extra model call small.
+# Copies come in a batch, close together, but other castings can come in
+# between: the last few, which keeps the extra model call small.
 SAME_WINDOW = 3 * 86400  # s
-SAME_RECENT = 1
+SAME_RECENT = 3
 SAME_TEXT = 700  # chars of a sent post kept to compare with
 SAME_MIN_TEXT = 40  # chars; shorter posts (a photo, "актуально") aren't compared
 # A bot may delete its messages only this long after sending: an older one
