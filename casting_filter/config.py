@@ -49,6 +49,8 @@ class Config:
     # Models tried alongside on every post, for comparison only: their
     # verdicts are logged, never acted on. (model, reasoning effort, API key)
     llm_shadow: tuple[tuple[str, str, str], ...]
+    # The application bot's token (@BotFather); empty: no application bot.
+    apply_bot_token: str
 
     state_dir: Path
 
@@ -66,5 +68,6 @@ class Config:
             llm_model=os.environ.get("LLM_MODEL", "meta/muse-spark-1.3-contributor"),
             llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "max").strip(),
             llm_shadow=_shadow(),
+            apply_bot_token=os.environ.get("APPLY_BOT_TOKEN", "").strip(),
             state_dir=Path(state),
         )

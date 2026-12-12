@@ -28,7 +28,7 @@ import time
 from dataclasses import dataclass, field
 
 import openai
-from telethon import TelegramClient, errors, events, functions, types, utils
+from telethon import Button, TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import SQLiteSession
 
 from .config import Config
@@ -545,8 +545,16 @@ class App:
         self.invites_paused_until = 0.0
         # How the owner finds the reader account (see account()).
         self.account_name: str | None = None
-        # The bot's username, for /invite links.
+        # The bot's username, for /invite links, and its id (a casting it sent,
+        # forwarded to the application bot, is read from the original post).
         self.bot_name: str | None = None
+        self.bot_id: int | None = None
+        # The application bot (APPLY_BOT_TOKEN): replies to castings from
+        # each person's form; a "📝 Заявка" button under each casting.
+        self.apply = None
+        if cfg.apply_bot_token:
+            from .apply import ApplyBot
+            self.apply = ApplyBot(self, cfg.apply_bot_token)
 
         # The last poll that read every channel.
         self.last_ok_poll: float | None = None
@@ -942,6 +950,15 @@ class App:
             self.on_message, events.NewMessage(incoming=True, func=lambda e: e.is_private)
         )
         await self.bot.start(bot_token=self.cfg.bot_token)
+        self.bot_id = int(self.cfg.bot_token.split(":")[0])
+        if self.apply is not None:
+            self.bot.add_event_handler(self.on_apply_button, events.CallbackQuery(pattern=rb"apply:"))
+            try:
+                await self.apply.start()
+            except Exception:
+                # The castings matter more: they go on without it.
+                log.exception("the application bot didn't start, going on without it")
+                self.apply = None
         self.user.add_event_handler(self.on_chat_message, events.NewMessage(func=lambda e: not e.is_private))
 
         # systemctl stop: disconnect cleanly, so the sessions get saved.
@@ -999,6 +1016,8 @@ class App:
                 except BaseException:
                     pass
             await self.bot.disconnect()
+            if self.apply is not None:
+                await self.apply.stop()
             await self.user.disconnect()
             self.store.close()
         if self.poller_failed:
@@ -1240,6 +1259,7 @@ class App:
         uid, name = row
         self.store.delete(f"profile:{uid}")
         self.store.delete(f"no_maybe:{uid}")
+        self.store.delete(f"anketa:{uid}")
         # Messages to them still on their way would hold their posts (give_up).
         for k in [k for k in self.sending if k.endswith(f":{uid}") and k.startswith(("hit:", "unchecked:"))]:
             del self.sending[k]
@@ -2294,6 +2314,31 @@ class App:
             parts.append(f'<a href="{link}">Открыть пост</a>')
         return "\n\n".join(parts)
 
+    def _buttons(self, post: Post):
+        """"📝 Заявка" under a casting, if there is an application bot."""
+        if self.apply is None:
+            return None
+        return [Button.inline("📝 Заявка", f"apply:{post.peer}:{post.msg_ids[0]}".encode())]
+
+    async def on_apply_button(self, ev) -> None:
+        """"📝 Заявка" tapped: the reply comes in the application bot's chat."""
+        uid = ev.sender_id
+        if self.apply is None or (uid != self.owner and not self.store.is_member(uid)):
+            await ev.answer()
+            return
+        try:
+            _, peer, msg_id = ev.data.decode().split(":")
+            peer, msg_id = int(peer), int(msg_id)
+        except ValueError:
+            await ev.answer()
+            return
+        await ev.answer(f"Пишу заявку, пришлю в @{self.apply.name}")
+        if not await self.apply.from_button(uid, peer, msg_id):
+            await self.bot.send_message(
+                uid, f"Сначала открой @{self.apply.name} и нажми «Start», потом снова нажми «📝 Заявка».",
+                parse_mode=None,
+            )
+
     async def send_hit(self, post: Post, uid: int, verdict: str, reason: str) -> None:
         """Raises if not delivered (also when he blocked the bot): the post waits.
 
@@ -2326,7 +2371,8 @@ class App:
                                  post.peer, post.msg_ids[0], uid, old_id,
                                  "replacing it" if replaces else "too old to delete, sending both")
             text = self._message(post, "✅ Подходит" if verdict == "yes" else "🤔 Возможно подходит", reason)
-            sent = await self.notify(key, text, to=uid, parse_mode="html", link_preview=False)
+            sent = await self.notify(key, text, to=uid, parse_mode="html", link_preview=False,
+                                     buttons=self._buttons(post))
             if sent is not None and len(post.text) >= SAME_MIN_TEXT:
                 self.store.add_hit(uid, sent.id, post.text[:SAME_TEXT])
             if replaces is not None:
@@ -2349,7 +2395,7 @@ class App:
                 await self.notify(
                     self._post_key("unchecked", post, uid),
                     self._message(post, "⚠️ Не смог проверить, посмотри сам", quote=False),
-                    to=uid, parse_mode="html", link_preview=False,
+                    to=uid, parse_mode="html", link_preview=False, buttons=self._buttons(post),
                 )
             except (errors.FloodWaitError, errors.UnauthorizedError):
                 raise
