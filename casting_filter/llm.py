@@ -153,7 +153,20 @@ class Draft:
 
 
 def _str(v) -> str:
-    return "" if v is None else str(v).strip()
+    if v is None:
+        return ""
+    if isinstance(v, list):
+        return "; ".join(_str(x) for x in v if _str(x))
+    return str(v).strip()
+
+
+# What a model writes for "not said" where it should give null.
+NOTHING = {"null", "none", "нет", "не указано", "не указан", "-", "—", "n/a"}
+
+
+def _maybe(v) -> str | None:
+    s = _str(v)
+    return None if s.lower() in NOTHING else s or None
 
 
 def _draft(raw: str) -> Draft:
@@ -166,12 +179,15 @@ def _draft(raw: str) -> Draft:
         if status not in DRAFT_STATUSES:
             status = "check"  # unclear: shown as something to check, never as certain
         answer = _str(it.get("answer"))
+        note = _str(it.get("note"))
         if status in ("unknown", "self"):
             answer = ""
         elif not answer:
             status = "unknown"
-        items.append(DraftItem(_str(it.get("ask")), answer, status, _str(it.get("note"))))
-    return Draft(items, _str(data.get("send_to")) or None, _str(data.get("deadline")) or None)
+        elif status == "ok" and note:
+            status = "check"  # a remark means some doubt: it's shown, not dropped
+        items.append(DraftItem(_str(it.get("ask")) or "Пункт", answer, status, note))
+    return Draft(items, _maybe(data.get("send_to")), _maybe(data.get("deadline")))
 
 
 def _json(raw: str) -> dict:

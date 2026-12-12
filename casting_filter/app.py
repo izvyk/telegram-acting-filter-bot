@@ -85,6 +85,7 @@ REPLACE_MAX = 47 * 3600  # s
 MAX_REASON = 500  # chars of the model's reason; a message may have 4096
 AUTH_CHECK_TIMEOUT = 15  # s; /start and /status don't wait longer
 NOTIFY_TIMEOUT = 60  # s; a message to the owner that takes longer counts as not sent
+APPLY_START_TIMEOUT = 60  # s; the application bot not up by then is left out
 PROBE_TIMEOUT = 15  # s; the bot not reaching Telegram within this holds a warning back
 PROBE_STALE = 600  # s; a check still pending this long is replaced by a new one
 TG_CONCURRENCY = 3  # parallel history requests
@@ -951,14 +952,9 @@ class App:
         )
         await self.bot.start(bot_token=self.cfg.bot_token)
         self.bot_id = int(self.cfg.bot_token.split(":")[0])
-        if self.apply is not None:
-            self.bot.add_event_handler(self.on_apply_button, events.CallbackQuery(pattern=rb"apply:"))
-            try:
-                await self.apply.start()
-            except Exception:
-                # The castings matter more: they go on without it.
-                log.exception("the application bot didn't start, going on without it")
-                self.apply = None
+        # Always, so a button from before the application bot was turned off
+        # gets an answer rather than spinning.
+        self.bot.add_event_handler(self.on_apply_button, events.CallbackQuery(pattern=rb"apply:"))
         self.user.add_event_handler(self.on_chat_message, events.NewMessage(func=lambda e: not e.is_private))
 
         # systemctl stop: disconnect cleanly, so the sessions get saved.
@@ -971,6 +967,9 @@ class App:
         self.poller.add_done_callback(self._poller_done)
         self.watchdog_task = asyncio.create_task(self.watchdog())
         self.quick_task = asyncio.create_task(self.quick_loop())
+        # In the background, with a time limit: an unreachable DC must not
+        # hold up the castings.
+        self.apply_task = asyncio.create_task(self._start_apply()) if self.apply is not None else None
         try:
             try:
                 me = await self.bot.get_me()
@@ -1007,7 +1006,7 @@ class App:
         finally:
             self.stopping = True
             tasks = [t for t in (self.poller, self.watchdog_task, self.quick_task, *self.quick_reads,
-                                 *self.shadow_tasks) if t is not None]
+                                 *self.shadow_tasks, getattr(self, "apply_task", None)) if t is not None]
             for t in tasks:
                 t.cancel()
             for t in tasks:
@@ -1017,11 +1016,28 @@ class App:
                     pass
             await self.bot.disconnect()
             if self.apply is not None:
-                await self.apply.stop()
+                try:
+                    await asyncio.wait_for(self.apply.stop(), NOTIFY_TIMEOUT)
+                except Exception:
+                    log.exception("stopping the application bot")
             await self.user.disconnect()
             self.store.close()
         if self.poller_failed:
             raise SystemExit(1)  # systemd restarts the service
+
+    async def _start_apply(self) -> None:
+        try:
+            await asyncio.wait_for(self.apply.start(), APPLY_START_TIMEOUT)
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            # The castings matter more: they go on without it.
+            log.error("the application bot didn't start, going on without it: %r", e)
+            apply, self.apply = self.apply, None
+            try:
+                await asyncio.wait_for(apply.stop(), NOTIFY_TIMEOUT)
+            except Exception:
+                pass
 
     def stop(self) -> None:
         log.info("stopping")
@@ -2323,21 +2339,31 @@ class App:
     async def on_apply_button(self, ev) -> None:
         """"📝 Заявка" tapped: the reply comes in the application bot's chat."""
         uid = ev.sender_id
-        if self.apply is None or (uid != self.owner and not self.store.is_member(uid)):
-            await ev.answer()
-            return
         try:
-            _, peer, msg_id = ev.data.decode().split(":")
-            peer, msg_id = int(peer), int(msg_id)
-        except ValueError:
-            await ev.answer()
-            return
-        await ev.answer(f"Пишу заявку, пришлю в @{self.apply.name}")
-        if not await self.apply.from_button(uid, peer, msg_id):
-            await self.bot.send_message(
-                uid, f"Сначала открой @{self.apply.name} и нажми «Start», потом снова нажми «📝 Заявка».",
-                parse_mode=None,
-            )
+            if uid != self.owner and not self.store.is_member(uid):
+                await ev.answer()
+                return
+            if self.apply is None:
+                await ev.answer("Заявки сейчас выключены.")
+                return
+            try:
+                _, peer, msg_id = ev.data.decode().split(":")
+                peer, msg_id = int(peer), int(msg_id)
+            except ValueError:
+                await ev.answer()
+                return
+            apply = self.apply
+            await ev.answer(f"Пишу заявку, пришлю в {apply.shown}")
+            why = await apply.from_button(uid, peer, msg_id)
+            if why == "start":
+                text = f"Сначала открой {apply.shown} и нажми «Start», потом снова нажми «📝 Заявка»."
+            elif why == "down":
+                text = f"{apply.shown} сейчас не отвечает. Попробуй через несколько минут."
+            else:
+                return
+            await self.bot.send_message(uid, text, parse_mode=None)
+        except Exception:
+            log.exception("the application button")
 
     async def send_hit(self, post: Post, uid: int, verdict: str, reason: str) -> None:
         """Raises if not delivered (also when he blocked the bot): the post waits.
