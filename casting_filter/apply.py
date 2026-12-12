@@ -96,7 +96,8 @@ class ApplyBot:
             catch_up=True, **RECONNECT,
         )
         # Few requests and the text matters: the main model, thinking harder.
-        self.llm = Classifier(cfg, effort="high", retries=1)
+        # Its own key, if given: the filter's usage stays apart.
+        self.llm = Classifier(cfg, api_key=cfg.apply_llm_api_key or None, effort="high", retries=1)
         self.name: str | None = None  # the bot's @username
         self.albums: dict[int, float] = {}  # grouped_id -> when (monotonic)
         self.tasks: set[asyncio.Task] = set()

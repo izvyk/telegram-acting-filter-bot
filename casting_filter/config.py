@@ -51,6 +51,9 @@ class Config:
     llm_shadow: tuple[tuple[str, str, str], ...]
     # The application bot's token (@BotFather); empty: no application bot.
     apply_bot_token: str
+    # Its own LLM API key, so the gateway's usage keeps the filter's cost
+    # apart; empty: LLM_API_KEY.
+    apply_llm_api_key: str
 
     state_dir: Path
 
@@ -69,5 +72,6 @@ class Config:
             llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "max").strip(),
             llm_shadow=_shadow(),
             apply_bot_token=os.environ.get("APPLY_BOT_TOKEN", "").strip(),
+            apply_llm_api_key=os.environ.get("APPLY_LLM_API_KEY", "").strip(),
             state_dir=Path(state),
         )
