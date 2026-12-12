@@ -790,6 +790,11 @@ class App:
             start = self.store.get("trouble_since")
             if start is None:
                 return
+            late = {k: f for k, f in self.sending.items() if k.startswith(f"trouble:{start}:")}
+            if late and not self._told() and await self._past_tense(late, float(start)):
+                self.store.delete("trouble_since")
+                self.store.delete("trouble_told")
+                return
             # A trouble message that went out late, or is still on its way
             # (sent once the connection was back), was told all the same.
             told = self._went_out(f"trouble:{start}:") or bool(self._told())
@@ -797,6 +802,31 @@ class App:
                 return
             self.store.delete("trouble_since")
             self.store.delete("trouble_told")
+
+    async def _past_tense(self, late: dict[str, asyncio.Future], start: float) -> bool:
+        """Nothing reached him while the trouble lasted (no internet, say):
+        the messages about it arrive only now, when it is over. Each is
+        rewritten as over, instead of an alarm plus "all works again".
+        Whether that was done; if not, he is told the usual way."""
+        text = (f"Был сбой: примерно {_ago(time.time() - start)} я не проверял посты, и написать тебе "
+                "об этом тоже не получалось. Сейчас всё снова работает, отложенные посты проверяю.")
+        edited = 0
+        for key, send in late.items():
+            try:
+                msg = await asyncio.wait_for(asyncio.shield(send), NOTIFY_TIMEOUT)
+            except asyncio.TimeoutError:
+                return False  # still not out
+            except Exception:
+                self.sending.pop(key, None)  # never went out
+                continue
+            try:
+                await asyncio.wait_for(self.bot.edit_message(self.owner, msg, text), NOTIFY_TIMEOUT)
+            except Exception as e:
+                log.warning("rewriting the late trouble message %s: %r", key, e)
+                return False
+            self.sending.pop(key, None)
+            edited += 1
+        return edited > 0
 
     async def tell_gone(self) -> None:
         """Chats of the list the account is no longer in. The other chats are
@@ -1422,8 +1452,14 @@ class App:
             raise
         except errors.RPCError as e:
             log.warning("folder link %s: %r", slug, e)
-            r.problems.append(f"{shown}: папка не открывается. Создай новую ссылку на неё и пришли ещё раз. "
-                              f"({_describe(e)})")
+            if getattr(e, "message", "") in ("INVITE_SLUG_EXPIRED", "INVITE_SLUG_INVALID", "INVITE_SLUG_EMPTY"):
+                # Revoked or deleted by whoever made it: no use retrying it.
+                r.problems.append(f"{shown}: эта ссылка на папку больше не действует (её удалили или "
+                                  "пересоздали). Создай новую: папка → «Поделиться папкой» → "
+                                  "«Создать ссылку», и пришли её.")
+            else:
+                r.problems.append(f"{shown}: папка не открывается. Создай новую ссылку на неё и пришли "
+                                  f"ещё раз. ({_describe(e)})")
             return
         if isinstance(invite, types.chatlists.ChatlistInviteAlready):
             folder_id, missing = invite.filter_id, invite.missing_peers
