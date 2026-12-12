@@ -17,7 +17,7 @@ from dataclasses import dataclass
 import openai
 from telethon import TelegramClient, errors, events, functions, types, utils
 
-from .app import MAX_IMAGES, RECONNECT, QuietSession, _describe, _photo_size, _username
+from .app import MAX_IMAGES, RECONNECT, QuietSession, _describe, _link, _photo_size, _username
 from .llm import Classifier, Draft
 
 log = logging.getLogger("casting_filter")
@@ -59,7 +59,6 @@ READ_TIMEOUT = 60  # s; reading a post through the reader account
 CHUNK = 3800  # chars per message: Telegram takes 4096
 
 MARKS = {"check": "⚠️", "unknown": "❓", "self": "❓"}
-NOTES = {"check": "проверь", "unknown": "нет в анкете", "self": "реши сам"}
 
 CUT = ("⚠️ Сам пост не открылся, пишу по отрывку из моего сообщения: что в посте "
        "после «…», могло пропасть. Надёжнее переслать сюда сам пост.")
@@ -80,6 +79,7 @@ class Source:
     images: list[bytes] | None = None
     warning: str | None = None  # shown above the reply
     failed: str | None = None  # instead of a reply
+    link: str | None = None  # the post, to go back to it from the reply
 
 
 def with_links(msgs) -> str:
@@ -149,32 +149,31 @@ def pre_chunks(text: str) -> list[str]:
     return _chunks(text.split("\n"), lambda t: "<pre>" + html.escape(t) + "</pre>")
 
 
-def render(d: Draft, warnings: list[str]) -> list[str]:
-    """The reply as HTML messages: warnings, where to send it, the text to
-    copy (in a block a tap copies), then what to check or fill in."""
+def render(d: Draft, warnings: list[str], link: str | None = None) -> list[str]:
+    """The reply as HTML messages: warnings, where to send it and a link to
+    the post, then the text to copy (in a block a tap copies), its items
+    marked ⚠️ or ❓ in place: no notes below, they were in the way."""
     head = [html.escape(w) for w in warnings]
     if d.send_to:
         head.append(f"<b>Куда отправлять:</b> {html.escape(d.send_to)}")
+    if link:
+        head.append(f'<a href="{html.escape(link)}">Открыть пост</a>')
     if d.deadline:
         head.append(f"<b>Срок:</b> {html.escape(d.deadline)}")
     if not d.items:
         head.append("В посте не нашёл, что нужно прислать для заявки.")
         return _chunks(head, lambda t: t)
-    lines, notes = [], []
+    lines = []
     for i, it in enumerate(d.items, 1):
         mark = MARKS.get(it.status)
         if it.status in ("ok", "check"):
             lines.append(f"{i}. {it.ask}: {it.answer}" + (f" {mark}" if mark else ""))
         else:
             lines.append(f"{i}. {it.ask}: {mark}")
-        if mark:
-            notes.append(f"{mark} {i} — {NOTES[it.status]}" + (f": {it.note}" if it.note else ""))
-    one = "\n\n".join(filter(None, ["\n".join(head), "<pre>" + html.escape("\n".join(lines)) + "</pre>",
-                                    html.escape("\n".join(notes))]))
+    one = "\n\n".join(filter(None, ["\n".join(head), "<pre>" + html.escape("\n".join(lines)) + "</pre>"]))
     if _size(one) <= CHUNK:
         return [one]
-    return [*_chunks(head, lambda t: t), *pre_chunks("\n".join(lines)),
-            *_chunks([html.escape(n) for n in notes], lambda t: t)]
+    return [*_chunks(head, lambda t: t), *pre_chunks("\n".join(lines))]
 
 
 class ApplyBot:
@@ -364,7 +363,7 @@ class ApplyBot:
         draft = guard(draft, anketa, src.text)
         log.info("application bot: reply for %s: %d items, %d to check or fill in", uid, len(draft.items),
                  sum(it.status != "ok" for it in draft.items))
-        first, *rest = render(draft, warnings)
+        first, *rest = render(draft, warnings, src.link)
         await note.edit(first, parse_mode="html", link_preview=False)
         for chunk in rest:
             await self.send(uid, chunk, parse_mode="html")
@@ -390,14 +389,17 @@ class ApplyBot:
         if from_filter:
             # Only its own link, hidden behind "Открыть пост": the excerpt may
             # quote links to other posts.
+            own = None
             for url in hidden:
-                if (m := POST_LINK.search(url)) and (got := await self.read_link(m)):
-                    return got
+                if m := POST_LINK.search(url):
+                    own = own or url
+                    if got := await self.read_link(m):
+                        return got
             if text.startswith("⚠️ Не смог проверить"):
                 # That message has no excerpt at all.
                 return Source(failed="Не смог открыть этот пост, а в моём сообщении его текста нет. "
                                      "Перешли сюда сам пост.")
-            return Source(with_links(msgs), await self.photos(msgs, self.client), warning=CUT)
+            return Source(with_links(msgs), await self.photos(msgs, self.client), warning=CUT, link=own)
         if len(msgs) == 1 and (m := POST_LINK.fullmatch(text)):
             return await self.read_link(m) or Source(failed=NOT_OPENED)
         if fwd is not None and isinstance(fwd.from_id, types.PeerChannel) and fwd.channel_post:
@@ -433,7 +435,7 @@ class ApplyBot:
                         entity, ids=list(range(max(1, msg_id - ALBUM_SPAN), msg_id + ALBUM_SPAN + 1)))
                     msgs = sorted((x for x in around if x is not None and x.grouped_id == m.grouped_id),
                                   key=lambda x: x.id)
-                return Source(with_links(msgs), await self.photos(msgs, user))
+                return Source(with_links(msgs), await self.photos(msgs, user), link=_link(entity, msg_id))
         except Exception as e:
             log.info("application bot: reading post %s/%s failed: %s", peer or name, msg_id, type(e).__name__)
             return None

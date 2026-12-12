@@ -2390,6 +2390,10 @@ class App:
                         log.warning("same-casting check for %s/%s failed, sending: %r",
                                     post.peer, post.msg_ids[0], e)
                         same, better = None, False
+                    else:
+                        if same is None:
+                            log.info("%s/%s for %s: not the same as any of the last %d sent",
+                                     post.peer, post.msg_ids[0], uid, len(recent))
                     self.progress()  # a model call may take minutes: not a hang
                     if same is not None:
                         if not better:
