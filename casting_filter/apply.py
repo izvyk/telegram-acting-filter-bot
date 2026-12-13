@@ -14,11 +14,10 @@ import logging
 import re
 from dataclasses import dataclass
 
-import openai
 from telethon import TelegramClient, errors, events, functions, types, utils
 
 from .app import MAX_IMAGES, RECONNECT, QuietSession, _describe, _link, _photo_size, _username
-from .llm import Classifier, Draft
+from .llm import BAD_REQUEST, Classifier, Draft
 
 log = logging.getLogger("casting_filter")
 
@@ -354,7 +353,7 @@ class ApplyBot:
         warnings = [src.warning] if src.warning else []
         try:
             draft = await self.llm.draft(anketa, src.text, src.images or [])
-        except openai.BadRequestError:
+        except BAD_REQUEST:
             if not src.images:
                 raise
             # The gateway may not take these images: the text alone, said so.

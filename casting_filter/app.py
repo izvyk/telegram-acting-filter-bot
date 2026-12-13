@@ -27,12 +27,13 @@ import sys
 import time
 from dataclasses import dataclass, field
 
+import anthropic
 import openai
 from telethon import Button, TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import SQLiteSession
 
 from .config import Config
-from .llm import Classifier
+from .llm import Classifier, NoCredit
 from .store import Store
 
 log = logging.getLogger("casting_filter")
@@ -474,11 +475,13 @@ def _per_post_error(e: BaseException) -> bool:
     flood waits or a revoked session) hold every post back until they pass.
     Anything else counts against the post.
     """
-    if isinstance(e, ModelSkipped):
+    if isinstance(e, (ModelSkipped, NoCredit)):
         return False
-    if isinstance(e, (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError)):
+    if isinstance(e, (openai.APIConnectionError, openai.RateLimitError, openai.InternalServerError,
+                      anthropic.APIConnectionError, anthropic.RateLimitError)):
         return False
-    if isinstance(e, openai.APIStatusError) and e.status_code in LLM_FATAL_STATUS:
+    if isinstance(e, (openai.APIStatusError, anthropic.APIStatusError)) and (
+            e.status_code in LLM_FATAL_STATUS or e.status_code >= 500):  # Anthropic: 529 overloaded
         return False
     if isinstance(e, (errors.FloodWaitError, errors.UnauthorizedError, errors.ServerError,
                       errors.TimedOutError, errors.AuthKeyError, errors.AuthKeyNotFound,

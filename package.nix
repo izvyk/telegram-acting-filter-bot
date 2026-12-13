@@ -18,6 +18,7 @@ python3Packages.buildPythonApplication {
   dependencies = with python3Packages; [
     telethon
     openai
+    anthropic
   ];
 
   pythonImportsCheck = [ "casting_filter.app" ];

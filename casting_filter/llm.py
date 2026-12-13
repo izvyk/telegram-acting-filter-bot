@@ -1,4 +1,5 @@
-"""Asks an OpenAI-compatible model whether a post is a casting that may fit the actor."""
+"""Asks a model whether a post is a casting that may fit the actor: Claude
+models through Anthropic's API, any other through an OpenAI-compatible one."""
 
 import base64
 import datetime as dt
@@ -7,12 +8,31 @@ import logging
 import re
 from dataclasses import dataclass
 
+import anthropic
 import openai
+from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
 from .config import Config
 
 log = logging.getLogger(__name__)
+
+# The request itself was refused (by either API): e.g. images it won't take.
+BAD_REQUEST = (openai.BadRequestError, anthropic.BadRequestError)
+# Anthropic's API wants a cap; thinking counts towards it.
+MAX_TOKENS = 16000
+
+
+class NoCredit(Exception):
+    """Anthropic's answer when the balance or the key's spend limit is used
+    up: a 400, but an outage to report at once, like a bad key, not this
+    post's fault."""
+    status_code = 402
+
+
+def anthropic_model(model: str) -> bool:
+    """Claude models go to Anthropic's API, any other to the gateway."""
+    return model.startswith("claude-")
 
 # A trailing backslash joins the lines: the model gets whole paragraphs.
 # The actor's profile goes last, after the rules it may override.
@@ -221,15 +241,21 @@ class Classifier:
         self.cfg = cfg
         self.model = model or cfg.llm_model
         self.effort = cfg.llm_reasoning_effort if effort is None else effort
-        self.client = AsyncOpenAI(
-            # A stuck request would hold up the whole poll: fail it and retry next poll.
-            base_url=cfg.llm_base_url, api_key=api_key or cfg.llm_api_key, timeout=timeout, max_retries=retries
-        )
+        # A stuck request would hold up the whole poll: fail it and retry next poll.
+        self.claude: AsyncAnthropic | None = None
+        self.client: AsyncOpenAI | None = None
+        if anthropic_model(self.model):
+            # api_key is the gateway's: Anthropic has its own.
+            self.claude = AsyncAnthropic(api_key=cfg.anthropic_api_key, timeout=timeout, max_retries=retries)
+        else:
+            self.client = AsyncOpenAI(
+                base_url=cfg.llm_base_url, api_key=api_key or cfg.llm_api_key, timeout=timeout, max_retries=retries
+            )
 
     async def classify(self, profile: str, text: str, images: list[bytes]) -> Verdict:
         try:
             return await self._ask(profile, text, images)
-        except openai.BadRequestError:
+        except BAD_REQUEST:
             if not images:
                 raise
             # The gateway may not take these images: the text alone beats nothing.
@@ -240,19 +266,9 @@ class Classifier:
 
     async def draft(self, anketa: str, text: str, images: list[bytes]) -> Draft:
         """What a post asks for and the person's form's answer to each."""
-        content: list[dict] = [{"type": "text", "text": text or "(в посте нет текста, только картинки)"}]
-        for img in images:
-            b64 = base64.b64encode(img).decode()
-            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
         system = DRAFT_PROMPT.format(anketa=anketa, today=dt.date.today().strftime("%d.%m.%Y"))
-        resp = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[{"role": "system", "content": system}, {"role": "user", "content": content}],
-            extra_body=self._extra() or None,
-        )
-        if not resp.choices:
-            raise ValueError(f"model reply without choices: {resp!r:.300}")
-        return _draft(resp.choices[0].message.content or "")
+        reply, _ = await self._chat(system, text, images)
+        return _draft(reply)
 
     async def same_as(self, text: str, recent: list[str]) -> tuple[int | None, bool]:
         """Whether a post is the same casting as one of recent ones: its
@@ -260,17 +276,8 @@ class Classifier:
         # A post's own text can't close or open a tag.
         clean = [re.sub(r"</?post\b", "post", t, flags=re.I) for t in recent]
         listed = "\n\n".join(f'<post id="{i}">\n{t}\n</post>' for i, t in enumerate(clean, 1))
-        resp = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": SAME_PROMPT.format(recent=listed)},
-                {"role": "user", "content": text},
-            ],
-            extra_body=self._extra() or None,
-        )
-        if not resp.choices:
-            raise ValueError(f"model reply without choices: {resp!r:.300}")
-        data = _json(resp.choices[0].message.content or "")
+        reply, _ = await self._chat(SAME_PROMPT.format(recent=listed), text, [])
+        data = _json(reply)
         same = data.get("same")
         if same is None or isinstance(same, bool) or not str(same).strip().isdigit():
             return None, False
@@ -278,6 +285,47 @@ class Classifier:
         if not 1 <= n <= len(recent):
             return None, False
         return n - 1, str(data.get("better")).strip().lower() == "true"
+
+    async def _chat(self, system: str, text: str, images: list[bytes]) -> tuple[str, tuple[int, int] | None]:
+        """One request: the system prompt, then the post (text and images).
+        The reply's text, and the tokens it took (prompt, completion) if known."""
+        text = text or "(в посте нет текста, только картинки)"
+        b64s = [base64.b64encode(img).decode() for img in images]
+        if self.claude is not None:
+            content: list[dict] = [
+                {"type": "image", "source": {"type": "base64", "media_type": "image/jpeg", "data": b}} for b in b64s
+            ]
+            content.append({"type": "text", "text": text})
+            # The effort is Claude's thinking depth; none: no thinking at all.
+            how = {"output_config": {"effort": self.effort}} if self.effort else {"thinking": {"type": "disabled"}}
+            try:
+                msg = await self.claude.messages.create(
+                    model=self.model, max_tokens=MAX_TOKENS, system=system,
+                    messages=[{"role": "user", "content": content}], **how,
+                )
+            except anthropic.BadRequestError as e:
+                if any(s in str(e).lower() for s in ("credit balance", "usage limit")):
+                    raise NoCredit(str(e)[:300]) from e
+                raise
+            if msg.stop_reason in ("refusal", "max_tokens"):
+                raise ValueError(f"model reply cut off: {msg.stop_reason}")
+            u = msg.usage
+            prompt = (u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0) \
+                + (getattr(u, "cache_creation_input_tokens", 0) or 0)
+            return "".join(b.text for b in msg.content if b.type == "text"), (prompt, u.output_tokens or 0)
+        parts: list[dict] = [{"type": "text", "text": text}]
+        parts += [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b}"}} for b in b64s]
+        resp = await self.client.chat.completions.create(
+            model=self.model,
+            messages=[{"role": "system", "content": system}, {"role": "user", "content": parts}],
+            extra_body=self._extra() or None,
+        )
+        if not resp.choices:
+            raise ValueError(f"model reply without choices: {resp!r:.300}")
+        usage = None
+        if (u := getattr(resp, "usage", None)) is not None:
+            usage = (getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0)
+        return resp.choices[0].message.content or "", usage
 
     def _extra(self) -> dict:
         extra = {}
@@ -287,23 +335,8 @@ class Classifier:
         return extra
 
     async def _ask(self, profile: str, text: str, images: list[bytes]) -> Verdict:
-        content: list[dict] = [{"type": "text", "text": text or "(в посте нет текста, только картинки)"}]
-        for img in images:
-            b64 = base64.b64encode(img).decode()
-            content.append({"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{b64}"}})
-
         system = SYSTEM_PROMPT.format(profile=profile, today=dt.date.today().strftime("%d.%m.%Y"))
-        resp = await self.client.chat.completions.create(
-            model=self.model,
-            messages=[
-                {"role": "system", "content": system},
-                {"role": "user", "content": content},
-            ],
-            extra_body=self._extra() or None,
-        )
-        if not resp.choices:
-            raise ValueError(f"model reply without choices: {resp!r:.300}")
-        v = _parse(resp.choices[0].message.content or "")
-        if (u := getattr(resp, "usage", None)) is not None:
-            v.usage = (getattr(u, "prompt_tokens", 0) or 0, getattr(u, "completion_tokens", 0) or 0)
+        reply, usage = await self._chat(system, text, images)
+        v = _parse(reply)
+        v.usage = usage
         return v

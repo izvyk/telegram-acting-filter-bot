@@ -46,7 +46,7 @@
 
 ### Бот для заявок
 
-Если задан `APPLY_BOT_TOKEN`, рядом работает второй бот, в своём чате и для тех же людей. `APPLY_LLM_API_KEY` — его собственный ключ модели, чтобы в расходах шлюза заявки шли отдельно от фильтра (без него — основной ключ). Он пишет отклик на кастинг по анкете. Анкету присылают ему одним сообщением: `/anketa` и дальше всё о себе. `/anketa` без текста показывает её в блоке, который легко скопировать.
+Если задан `APPLY_BOT_TOKEN`, рядом работает второй бот, в своём чате и для тех же людей. `APPLY_LLM_API_KEY` — его собственный ключ модели, чтобы в расходах шлюза заявки шли отдельно от фильтра (без него — основной ключ; для модели Claude он не нужен, там один `ANTHROPIC_API_KEY`). Он пишет отклик на кастинг по анкете. Анкету присылают ему одним сообщением: `/anketa` и дальше всё о себе. `/anketa` без текста показывает её в блоке, который легко скопировать.
 
 Боту пересылают пост с кастингом: из канала, ссылкой или кастинг, который прислал первый бот. Ещё проще нажать «📝 Заявка» под кастингом от первого бота. Пост бот читает целиком через аккаунт-читатель (в сообщениях первого бота текст обрезан). В ответ приходит, куда отправлять заявку, срок, если он указан, и текст заявки по пунктам, которые просит пост.
 
@@ -73,12 +73,13 @@
 
 ## Установка (NixOS)
 
-`flake.nix` экспортирует `nixosModules.default` с `services.casting-filter`. Это systemd-сервис с `DynamicUser`, исходящие соединения ему разрешены только к Telegram и Cloudflare (через него работает api.haimaker.ai).
+`flake.nix` экспортирует `nixosModules.default` с `services.casting-filter`. Это systemd-сервис с `DynamicUser`, исходящие соединения ему разрешены только к Telegram, Cloudflare (через него работает api.haimaker.ai) и api.anthropic.com.
 
 ```nix
 services.casting-filter = {
   enable = true;
-  # TG_API_ID, TG_API_HASH, BOT_TOKEN, LLM_API_KEY и OWNER_ID
+  # TG_API_ID, TG_API_HASH, BOT_TOKEN, LLM_API_KEY (или ANTHROPIC_API_KEY
+  # для модели Claude) и OWNER_ID
   # (числовой Telegram ID актёра, его показывает @userinfobot)
   environmentFile = "/run/secrets/casting-filter";
 };
@@ -86,8 +87,8 @@ services.casting-filter = {
 
 После деплоя нужно войти аккаунтом-читателем: `doas casting-filter-login` (или через `sudo`). Команда спросит номер, код и облачный пароль, если он есть. Сервис на это время останавливается. Код нельзя пересылать через Telegram, иначе Telegram заблокирует вход.
 
-Модель по умолчанию `meta/muse-spark-1.3-contributor` через Haimaker с `reasoning_effort=max`. Вместо неё подойдёт любая OpenAI-совместимая, она задаётся через `settings` (`LLM_BASE_URL`, `LLM_MODEL`, `LLM_REASONING_EFFORT`). При смене провайдера нужно поправить разрешённые адреса в `module.nix`.
+Модель по умолчанию `meta/muse-spark-1.3-contributor` через Haimaker с `reasoning_effort=max`. Вместо неё подойдёт любая OpenAI-совместимая, она задаётся через `settings` (`LLM_BASE_URL`, `LLM_MODEL`, `LLM_REASONING_EFFORT`). При смене провайдера нужно поправить разрешённые адреса в `module.nix`. Модель Claude (`LLM_MODEL=claude-haiku-5-5` и любая другая, чьё имя начинается с `claude-`) идёт напрямую в API Anthropic через их SDK, с ключом `ANTHROPIC_API_KEY`. `LLM_REASONING_EFFORT` для неё задаёт effort (`low`…`max`). Пустое значение выключает размышления, но так умеет только Haiku: у Opus и Sonnet это ошибка на каждом запросе. Если кредиты Anthropic или лимит расходов ключа кончились, бот считает это проблемой ключа и сразу пишет владельцу. Ключ шлюза (`LLM_API_KEY`) тогда нужен, только если какая-то теневая модель идёт через шлюз.
 
-Для сравнения моделей есть теневой режим: `LLM_SHADOW_MODELS="qwen/qwen3.7-flash@low mistralai/mistral-small-3.2-24b-instruct@none"` (после `@` уровень reasoning, `none` — не передавать). Каждый пост, кроме основной модели, проверяют и эти. Их решения только пишутся в лог (`shadow … DIFFERS`, если не совпало с основной), вместе с токенами запроса. `LLM_SHADOW_KEYS` — ключи для них в том же порядке, чтобы расход каждой был виден в кабинете отдельно; без него используется основной ключ.
+Для сравнения моделей есть теневой режим: `LLM_SHADOW_MODELS="qwen/qwen3.7-flash@low mistralai/mistral-small-3.2-24b-instruct@none"` (после `@` уровень reasoning, `none` — не передавать). Каждый пост, кроме основной модели, проверяют и эти. Их решения только пишутся в лог (`shadow … DIFFERS`, если не совпало с основной), вместе с токенами запроса. `LLM_SHADOW_KEYS` — ключи для них в том же порядке, чтобы расход каждой был виден в кабинете отдельно; без него используется основной ключ. Теневая модель может быть и Claude, и моделью шлюза, независимо от основной.
 
-Локальный запуск: `nix develop`, затем задать переменные `TG_API_ID`, `TG_API_HASH`, `BOT_TOKEN`, `LLM_API_KEY` и `OWNER_ID`, войти командой `python -m casting_filter.app login` и запустить `python -m casting_filter.app`. Состояние сохраняется в `./state`.
+Локальный запуск: `nix develop`, затем задать переменные `TG_API_ID`, `TG_API_HASH`, `BOT_TOKEN`, `LLM_API_KEY` (или `ANTHROPIC_API_KEY`) и `OWNER_ID`, войти командой `python -m casting_filter.app login` и запустить `python -m casting_filter.app`. Состояние сохраняется в `./state`.

@@ -26,7 +26,7 @@ def _shadow() -> tuple[tuple[str, str, str], ...]:
         if not model:
             continue
         effort = main_effort if not effort else "" if effort.lower() == "none" else effort
-        out.append((model, effort, keys[i] if i < len(keys) else _req("LLM_API_KEY")))
+        out.append((model, effort, keys[i] if i < len(keys) else os.environ.get("LLM_API_KEY", "").strip()))
     return tuple(out)
 
 
@@ -36,15 +36,20 @@ class Config:
     api_id: int
     api_hash: str
     bot_token: str
+    # The gateway's (OpenAI-compatible), and Anthropic's for Claude models;
+    # each needed only if some model goes there.
     llm_api_key: str
+    anthropic_api_key: str
 
     # The actor's numeric Telegram id: the only one the bot talks to.
     owner_id: int
 
-    # LLM: any OpenAI-compatible endpoint.
+    # LLM: a Claude model ("claude-...") through Anthropic's API, any other
+    # through this OpenAI-compatible endpoint.
     llm_base_url: str
     llm_model: str
-    # Sent as `reasoning_effort`; empty = don't send it.
+    # Sent as `reasoning_effort` (Claude: the effort); empty = don't send it
+    # (Claude: no thinking).
     llm_reasoning_effort: str
     # Models tried alongside on every post, for comparison only: their
     # verdicts are logged, never acted on. (model, reasoning effort, API key)
@@ -61,16 +66,22 @@ class Config:
     def from_env(cls) -> "Config":
         # systemd StateDirectory=; ./state for a local run.
         state = os.environ.get("STATE_DIRECTORY") or "state"
+        model = os.environ.get("LLM_MODEL", "meta/muse-spark-1.3-contributor").strip()
+        shadow = _shadow()
+        # The application bot uses the main model.
+        claude = [m for m in (model, *(s[0] for s in shadow)) if m.startswith("claude-")]
+        other = [m for m in (model, *(s[0] for s in shadow if not s[2])) if not m.startswith("claude-")]
         return cls(
             api_id=int(_req("TG_API_ID")),
             api_hash=_req("TG_API_HASH"),
             bot_token=_req("BOT_TOKEN"),
-            llm_api_key=_req("LLM_API_KEY"),
+            llm_api_key=_req("LLM_API_KEY") if other else os.environ.get("LLM_API_KEY", "").strip(),
+            anthropic_api_key=_req("ANTHROPIC_API_KEY") if claude else "",
             owner_id=int(_req("OWNER_ID")),
             llm_base_url=os.environ.get("LLM_BASE_URL", "https://api.haimaker.ai/v1"),
-            llm_model=os.environ.get("LLM_MODEL", "meta/muse-spark-1.3-contributor"),
+            llm_model=model,
             llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "max").strip(),
-            llm_shadow=_shadow(),
+            llm_shadow=shadow,
             apply_bot_token=os.environ.get("APPLY_BOT_TOKEN", "").strip(),
             apply_llm_api_key=os.environ.get("APPLY_LLM_API_KEY", "").strip(),
             state_dir=Path(state),

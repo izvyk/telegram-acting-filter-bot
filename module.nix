@@ -53,6 +53,14 @@ let
     "2a06:98c0::/29"
     "2c0f:f248::/32"
   ];
+
+  # https://platform.claude.com/docs/en/api/ip-addresses (inbound):
+  # api.anthropic.com, for Claude models.
+  anthropicIPs = [
+    "160.79.104.0/23"
+    "153.61.224.0/22"
+    "2607:6bc0::/48"
+  ];
 in
 {
   options.services.casting-filter = {
@@ -68,7 +76,8 @@ in
       type = lib.types.path;
       description = ''
         File with the secrets, one VAR=value per line: TG_API_ID, TG_API_HASH
-        (my.telegram.org), BOT_TOKEN (@BotFather), LLM_API_KEY, and OWNER_ID:
+        (my.telegram.org), BOT_TOKEN (@BotFather), LLM_API_KEY (the gateway's)
+        and/or ANTHROPIC_API_KEY (for a "claude-..." model), and OWNER_ID:
         the actor's numeric Telegram id (@userinfobot shows it), the only one
         the bot talks to. Not a secret, but it identifies a person, so it
         stays out of the Nix config.
@@ -83,7 +92,8 @@ in
       };
       description = ''
         Other environment variables, see casting_filter/config.py:
-        LLM_BASE_URL, LLM_MODEL, LLM_REASONING_EFFORT, LOG_LEVEL.
+        LLM_BASE_URL, LLM_MODEL, LLM_REASONING_EFFORT, LLM_SHADOW_MODELS,
+        LOG_LEVEL.
       '';
     };
   };
@@ -132,11 +142,11 @@ in
         WorkingDirectory = "%S/casting-filter";
         UMask = "0077";
 
-        # Telegram and the LLM API, nothing else: not this host, the LAN or
+        # Telegram and the LLM APIs, nothing else: not this host, the LAN or
         # the tailnet. DNS goes through nscd's unix socket (not filtered), or
         # resolved's stub where there is no nscd.
         IPAddressDeny = "any";
-        IPAddressAllow = telegramIPs ++ cloudflareIPs ++ [ "127.0.0.53" ];
+        IPAddressAllow = telegramIPs ++ cloudflareIPs ++ anthropicIPs ++ [ "127.0.0.53" ];
         RestrictAddressFamilies = [
           "AF_INET"
           "AF_INET6"
