@@ -509,7 +509,7 @@ class App:
         self.cfg = cfg
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         self.store = Store(cfg.state_dir / "state.db")
-        self.llm = Classifier(cfg)
+        self.llm = Classifier(cfg, fallback_model=cfg.llm_fallback_model or None)
         # Models tried alongside for comparison (LLM_SHADOW_MODELS): their
         # verdicts only go to the log. In the background, a few at a time:
         # they never hold up a post or count as the model's failures.
@@ -1359,6 +1359,10 @@ class App:
         lines.append(
             f"За сутки: просмотрено {sum(day.values())}, прислал {self._sent(day, self.owner)}"
         )
+        if (why := self.llm.on_fallback()) is not None:
+            # Nothing for him to do: posts are checked as usual.
+            lines.append(f"Модель: пока запасная ({self.llm.fallback.model}), основная "
+                         f"({self.llm.model}) не работает: {why}. Пробую её раз в час.")
         await ev.respond("\n".join(lines), parse_mode=None)
 
     async def cmd_list(self, ev) -> None:
@@ -2261,8 +2265,9 @@ class App:
                 v = await self.llm.classify(profile, post.text, images)
             self.progress()  # a model call may take minutes: not a hang
             self.store.add_verdict(v.verdict, self._stat_id(uid))
-            log.info("%s/%s for %s: %s (%s) [%s]", getattr(post.entity, "title", post.peer),
-                     post.msg_ids[0], uid, v.verdict, v.reason, _tokens(v))
+            by = f" by {v.model}" if v.model and v.model != self.llm.model else ""  # the fallback
+            log.info("%s/%s for %s: %s (%s) [%s]%s", getattr(post.entity, "title", post.peer),
+                     post.msg_ids[0], uid, v.verdict, v.reason, _tokens(v), by)
             self.verdicts[(post.peer, post.msg_ids[0], uid)] = v
             for shadow in self.shadows:
                 if len(self.shadow_tasks) >= SHADOW_BACKLOG:
@@ -2270,7 +2275,7 @@ class App:
                     if self.shadow_skipped % 100 == 1:
                         log.warning("shadow models fall behind: %d skipped so far", self.shadow_skipped)
                     continue
-                task = asyncio.create_task(self._shadow(shadow, post, uid, profile, images, v.verdict))
+                task = asyncio.create_task(self._shadow(shadow, post, uid, profile, images, v.verdict, by))
                 self.shadow_tasks.add(task)
                 task.add_done_callback(self.shadow_tasks.discard)
 
@@ -2294,7 +2299,7 @@ class App:
         return failed[0]
 
     async def _shadow(self, shadow: Classifier, post: Post, uid: int, profile: str,
-                      images: list[bytes], main: str) -> None:
+                      images: list[bytes], main: str, by: str = "") -> None:
         """A comparison model's verdict on the same request, to the log only."""
         try:
             async with self.shadow_sem:
@@ -2302,11 +2307,11 @@ class App:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log.info("shadow %s %s/%s for %s: failed (main %s): %r",
-                     shadow.model, post.peer, post.msg_ids[0], uid, main, e)
+            log.info("shadow %s %s/%s for %s: failed (main %s%s): %r",
+                     shadow.model, post.peer, post.msg_ids[0], uid, main, by, e)
             return
-        log.info("shadow %s %s/%s for %s: %s (main %s%s) [%s]%s %s", shadow.model, post.peer,
-                 post.msg_ids[0], uid, v.verdict, main, "" if v.verdict == main else ", DIFFERS",
+        log.info("shadow %s %s/%s for %s: %s (main %s%s%s) [%s]%s %s", shadow.model, post.peer,
+                 post.msg_ids[0], uid, v.verdict, main, by, "" if v.verdict == main else ", DIFFERS",
                  _tokens(v), " text-only" if v.text_only else "", v.reason)
 
     async def _images(self, post: Post) -> list[bytes]:

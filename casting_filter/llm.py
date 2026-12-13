@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass
 
 import anthropic
@@ -28,6 +29,45 @@ class NoCredit(Exception):
     up: a 400, but an outage to report at once, like a bad key, not this
     post's fault."""
     status_code = 402
+
+
+class Refused(ValueError):
+    """The model declined to answer (Anthropic's stop_reason "refusal")."""
+
+
+# A spent balance, a bad key or a wrong model name won't pass by itself:
+# after one, the fallback model answers for this long before the main one is
+# tried again. Anthropic's monthly credits arrive on their own.
+FALLBACK_HOLD = 3600  # s
+LONG_OUTAGE = (401, 402, 403, 404)
+# Short outages (overload, timeouts) this many in a row: the fallback
+# answers for SHORT_HOLD, so a long outage isn't waited out on every request.
+SHORT_STREAK = 3
+SHORT_HOLD = 600  # s
+# With a fallback, the main model is given up on sooner: a hung request
+# mustn't take minutes before the fallback is even asked.
+MAIN_TIMEOUT = 120  # s; a long draft at high effort takes a while
+MAIN_RETRIES = 1
+
+
+def _outage(e: BaseException) -> str | None:
+    """Whether the main model failing so is worth asking the fallback:
+    "long" (balance, key, model name), "short" (network, overload, rate
+    limit, server error, a refusal), or None: the request's own fault (a bad
+    request, an unreadable reply), the same with any model."""
+    if isinstance(e, NoCredit):
+        return "long"
+    if isinstance(e, Refused):
+        return "short"
+    if isinstance(e, (openai.APIConnectionError, anthropic.APIConnectionError,
+                      openai.RateLimitError, anthropic.RateLimitError)):
+        return "short"  # timeouts are connection errors in both SDKs
+    if isinstance(e, (openai.APIStatusError, anthropic.APIStatusError)):
+        if e.status_code in LONG_OUTAGE:
+            return "long"
+        if e.status_code >= 500:
+            return "short"
+    return None
 
 
 def anthropic_model(model: str) -> bool:
@@ -108,6 +148,8 @@ class Verdict:
     usage: tuple[int, int] | None = None
     # The images were refused, so the model judged the text alone.
     text_only: bool = False
+    # The model that answered (the fallback, if the main one was out of order).
+    model: str = ""
 
 
 def _parse(raw: str) -> Verdict:
@@ -236,9 +278,21 @@ def _json(raw: str) -> dict:
 
 class Classifier:
     def __init__(self, cfg: Config, model: str | None = None, api_key: str | None = None,
-                 effort: str | None = None, timeout: float = 180, retries: int = 2):
-        """model, api_key, effort: instead of the configured ones (a shadow model)."""
+                 effort: str | None = None, timeout: float = 180, retries: int = 2,
+                 fallback_model: str | None = None):
+        """model, api_key, effort: instead of the configured ones (a shadow
+        model). fallback_model: asked, with the same api_key and effort,
+        when the main one is out of order (see _outage)."""
         self.cfg = cfg
+        self.fallback = (Classifier(cfg, fallback_model, api_key, effort, timeout, min(retries, 1))
+                         if fallback_model else None)
+        if self.fallback is not None:
+            timeout, retries = min(timeout, MAIN_TIMEOUT), min(retries, MAIN_RETRIES)
+        # While on hold the fallback answers alone; all monotonic times.
+        self.hold_until = 0.0
+        self.hold_since = 0.0  # when it began: a request sent before can't end it
+        self.hold_error: BaseException | None = None  # the main model's, why
+        self.short_streak = 0  # short outages in a row
         self.model = model or cfg.llm_model
         self.effort = cfg.llm_reasoning_effort if effort is None else effort
         # A stuck request would hold up the whole poll: fail it and retry next poll.
@@ -259,7 +313,8 @@ class Classifier:
             if not images:
                 raise
             # The gateway may not take these images: the text alone beats nothing.
-            log.warning("%s rejected the request with images, retrying with text only", self.model)
+            log.warning("%s%s rejected the request with images, retrying with text only", self.model,
+                        " or its fallback" if self.fallback is not None else "")
             v = await self._ask(profile, text, [])
             v.text_only = True
             return v
@@ -267,7 +322,7 @@ class Classifier:
     async def draft(self, anketa: str, text: str, images: list[bytes]) -> Draft:
         """What a post asks for and the person's form's answer to each."""
         system = DRAFT_PROMPT.format(anketa=anketa, today=dt.date.today().strftime("%d.%m.%Y"))
-        reply, _ = await self._chat(system, text, images)
+        reply, _, _ = await self._chat(system, text, images)
         return _draft(reply)
 
     async def same_as(self, text: str, recent: list[str]) -> tuple[int | None, bool]:
@@ -276,7 +331,7 @@ class Classifier:
         # A post's own text can't close or open a tag.
         clean = [re.sub(r"</?post\b", "post", t, flags=re.I) for t in recent]
         listed = "\n\n".join(f'<post id="{i}">\n{t}\n</post>' for i, t in enumerate(clean, 1))
-        reply, _ = await self._chat(SAME_PROMPT.format(recent=listed), text, [])
+        reply, _, _ = await self._chat(SAME_PROMPT.format(recent=listed), text, [])
         data = _json(reply)
         same = data.get("same")
         if same is None or isinstance(same, bool) or not str(same).strip().isdigit():
@@ -286,9 +341,82 @@ class Classifier:
             return None, False
         return n - 1, str(data.get("better")).strip().lower() == "true"
 
-    async def _chat(self, system: str, text: str, images: list[bytes]) -> tuple[str, tuple[int, int] | None]:
+    def on_fallback(self) -> str | None:
+        """Why the fallback model answers for now, if it does."""
+        if self.fallback is not None and time.monotonic() < self.hold_until:
+            e = self.hold_error
+            return f"{type(e).__name__}: {e}"[:200] if e is not None else "?"
+        return None
+
+    async def _fall_back(self, main_error: BaseException, held: bool, system: str, text: str,
+                         images: list[bytes]) -> tuple[str, tuple[int, int] | None, str]:
+        """The fallback's answer. If it fails too:
+        - a bad request (images it won't take): that error, so the caller
+          can retry without the images;
+        - the request's own fault otherwise (an unreadable reply), while
+          held (the fallback stands in for long): that error, the post's;
+        - else the main model's error: it says what to fix (credits, key)
+          and that it's an outage, not this post's fault. The fallback's
+          own goes to the log."""
+        fb = self.fallback
+        try:
+            return (*await fb._call(system, text, images), fb.model)
+        except Exception as e:
+            if isinstance(e, BAD_REQUEST) or (held and _outage(e) is None):
+                raise
+            log.warning("fallback %s failed too: %r", fb.model, e)
+            raise main_error.with_traceback(None) from e
+
+    def _hold(self, error: BaseException, seconds: float, now: float) -> None:
+        if self.on_fallback() is None:
+            # A warning on a switch; a retry after the hold that fails again
+            # (hourly, while the credits are spent) is only info.
+            (log.warning if self.hold_error is None else log.info)(
+                "%s out of order (%s): %s answers for %d min", self.model,
+                type(error).__name__, self.fallback.model, seconds // 60)
+            self.hold_since = now
+        self.hold_until = max(self.hold_until, now + seconds)
+        self.hold_error = error
+
+    async def _chat(self, system: str, text: str, images: list[bytes]) -> tuple[str, tuple[int, int] | None, str]:
         """One request: the system prompt, then the post (text and images).
-        The reply's text, and the tokens it took (prompt, completion) if known."""
+        The reply's text, the tokens it took (prompt, completion) if known,
+        and the model that answered: the fallback's, when the main one is
+        out of order. Raises the fallback's error if it fails too."""
+        fb = self.fallback
+        if fb is None:
+            return (*await self._call(system, text, images), self.model)
+        if self.on_fallback() is not None:
+            return await self._fall_back(self.hold_error, True, system, text, images)
+        started = time.monotonic()
+        try:
+            reply = await self._call(system, text, images)
+        except Exception as e:
+            kind = _outage(e)
+            if kind is None:
+                raise
+            now = time.monotonic()
+            if kind == "long":
+                self._hold(e, FALLBACK_HOLD, now)
+            elif isinstance(e, Refused):
+                log.info("%s refused: this request goes to %s", self.model, fb.model)
+            else:
+                self.short_streak += 1
+                if self.short_streak >= SHORT_STREAK:
+                    self._hold(e, SHORT_HOLD, now)
+                else:
+                    log.info("%s failed (%s): this request goes to %s", self.model, type(e).__name__, fb.model)
+            return await self._fall_back(e, self.on_fallback() is not None, system, text, images)
+        self.short_streak = 0
+        # Only a request sent after the hold began shows the model is back:
+        # one already on its way when the credits ran out proves nothing.
+        if self.hold_error is not None and started >= self.hold_since:
+            log.warning("%s answers again", self.model)
+            self.hold_error, self.hold_until = None, 0.0
+        return (*reply, self.model)
+
+    async def _call(self, system: str, text: str, images: list[bytes]) -> tuple[str, tuple[int, int] | None]:
+        """The request to this model itself: the reply's text and its tokens."""
         text = text or "(в посте нет текста, только картинки)"
         b64s = [base64.b64encode(img).decode() for img in images]
         if self.claude is not None:
@@ -307,8 +435,10 @@ class Classifier:
                 if any(s in str(e).lower() for s in ("credit balance", "usage limit")):
                     raise NoCredit(str(e)[:300]) from e
                 raise
-            if msg.stop_reason in ("refusal", "max_tokens"):
-                raise ValueError(f"model reply cut off: {msg.stop_reason}")
+            if msg.stop_reason == "refusal":
+                raise Refused("the model refused to answer")
+            if msg.stop_reason == "max_tokens":
+                raise ValueError("model reply cut off: max_tokens")
             u = msg.usage
             prompt = (u.input_tokens or 0) + (getattr(u, "cache_read_input_tokens", 0) or 0) \
                 + (getattr(u, "cache_creation_input_tokens", 0) or 0)
@@ -336,7 +466,8 @@ class Classifier:
 
     async def _ask(self, profile: str, text: str, images: list[bytes]) -> Verdict:
         system = SYSTEM_PROMPT.format(profile=profile, today=dt.date.today().strftime("%d.%m.%Y"))
-        reply, usage = await self._chat(system, text, images)
+        reply, usage, model = await self._chat(system, text, images)
         v = _parse(reply)
         v.usage = usage
+        v.model = model
         return v

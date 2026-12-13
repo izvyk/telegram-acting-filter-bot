@@ -192,7 +192,8 @@ class ApplyBot:
         # (unless the provider takes no effort at all). Its own key, if
         # given: the filter's usage stays apart.
         self.llm = Classifier(cfg, api_key=cfg.apply_llm_api_key or None,
-                              effort="high" if cfg.llm_reasoning_effort else "", retries=1)
+                              effort="high" if cfg.llm_reasoning_effort else "", retries=1,
+                              fallback_model=cfg.llm_fallback_model or None)
         self.name: str | None = None  # the bot's @username, once started
         self.albums: dict[int, list] = {}  # grouped_id -> the parts arrived so far
         self.busy: set[tuple] = set()  # (uid, peer, msg_id) being written from a button

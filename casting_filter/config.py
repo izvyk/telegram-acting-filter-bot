@@ -54,6 +54,9 @@ class Config:
     # Models tried alongside on every post, for comparison only: their
     # verdicts are logged, never acted on. (model, reasoning effort, API key)
     llm_shadow: tuple[tuple[str, str, str], ...]
+    # Asked instead when the main model is out of order (Anthropic's credits
+    # spent, an outage); empty: none.
+    llm_fallback_model: str
     # The application bot's token (@BotFather); empty: no application bot.
     apply_bot_token: str
     # Its own LLM API key, so the gateway's usage keeps the filter's cost
@@ -68,9 +71,11 @@ class Config:
         state = os.environ.get("STATE_DIRECTORY") or "state"
         model = os.environ.get("LLM_MODEL", "meta/muse-spark-1.3-contributor").strip()
         shadow = _shadow()
-        # The application bot uses the main model.
-        claude = [m for m in (model, *(s[0] for s in shadow)) if m.startswith("claude-")]
-        other = [m for m in (model, *(s[0] for s in shadow if not s[2])) if not m.startswith("claude-")]
+        fallback = os.environ.get("LLM_FALLBACK_MODEL", "").strip()
+        # The application bot uses the main model and its fallback.
+        main = (model, *([fallback] if fallback else []))
+        claude = [m for m in (*main, *(s[0] for s in shadow)) if m.startswith("claude-")]
+        other = [m for m in (*main, *(s[0] for s in shadow if not s[2])) if not m.startswith("claude-")]
         return cls(
             api_id=int(_req("TG_API_ID")),
             api_hash=_req("TG_API_HASH"),
@@ -82,6 +87,7 @@ class Config:
             llm_model=model,
             llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "max").strip(),
             llm_shadow=shadow,
+            llm_fallback_model=fallback,
             apply_bot_token=os.environ.get("APPLY_BOT_TOKEN", "").strip(),
             apply_llm_api_key=os.environ.get("APPLY_LLM_API_KEY", "").strip(),
             state_dir=Path(state),
