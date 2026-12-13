@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from telethon import TelegramClient, errors, events, functions, types, utils
 
 from .app import MAX_IMAGES, RECONNECT, QuietSession, _describe, _link, _photo_size, _username
-from .llm import BAD_REQUEST, Classifier, Draft
+from .llm import BAD_REQUEST, Classifier, Draft, anthropic_model
 
 log = logging.getLogger("casting_filter")
 
@@ -55,6 +55,7 @@ FILTER_MARKS = ("✅ Подходит", "🤔 Возможно подходит"
 ALBUM_COLLECT = 2  # s; the parts of a forwarded album arrive one by one
 ALBUM_SPAN = 10  # messages around a post searched for the rest of its album
 READ_TIMEOUT = 60  # s; reading a post through the reader account
+DRAFT_TIMEOUT = 180  # s; a model thinking hard over a long post
 CHUNK = 3800  # chars per message: Telegram takes 4096
 
 MARKS = {"check": "⚠️", "unknown": "❓", "self": "❓"}
@@ -107,9 +108,10 @@ def guard(d: Draft, anketa: str, post: str) -> Draft:
             return fact in numbers  # whole numbers: "25" isn't in "2025"
         return fact in anketa or fact in post
 
-    for it in d.items:
-        if it.status not in ("ok", "check"):
+    for it in ([d.subject] if d.subject else []) + d.items:
+        if not it.answer:
             continue
+        # A choice or a suggestion ("self") can carry facts too.
         alien = [f.rstrip(".,;:!?)»\"'") for f in FACT.findall(it.answer) if not known(f)]
         if alien:
             it.status = "check"
@@ -148,10 +150,19 @@ def pre_chunks(text: str) -> list[str]:
     return _chunks(text.split("\n"), lambda t: "<pre>" + html.escape(t) + "</pre>")
 
 
+def _line(it, num: str = "") -> str:
+    mark = MARKS.get(it.status)
+    if not it.answer:
+        return f"{num}{it.ask}: {mark}"
+    text = f"{it.ask}: {it.answer}" if it.label and it.ask else it.answer
+    return num + text + (f" {mark}" if mark else "")
+
+
 def render(d: Draft, warnings: list[str], link: str | None = None) -> list[str]:
-    """The reply as HTML messages: warnings, where to send it and a link to
-    the post, then the text to copy (in a block a tap copies), its items
-    marked ⚠️ or ❓ in place: no notes below, they were in the way."""
+    """The reply as HTML messages: warnings, where to send it, a link to the
+    post and what else it asks for, then the application to copy (in a
+    block a tap copies): the subject line and the post's items, marked ⚠️
+    or ❓ in place. No notes below: they were in the way."""
     head = [html.escape(w) for w in warnings]
     if d.send_to:
         head.append(f"<b>Куда отправлять:</b> {html.escape(d.send_to)}")
@@ -159,16 +170,13 @@ def render(d: Draft, warnings: list[str], link: str | None = None) -> list[str]:
         head.append(f'<a href="{html.escape(link)}">Открыть пост</a>')
     if d.deadline:
         head.append(f"<b>Срок:</b> {html.escape(d.deadline)}")
-    if not d.items:
-        head.append("В посте не нашёл, что нужно прислать для заявки.")
+    head += [f"❓ Ещё просят: {html.escape(x)}" for x in d.extra]
+    if not d.items and not d.subject:
+        if not d.extra:
+            head.append("В посте не нашёл, что нужно прислать для заявки.")
         return _chunks(head, lambda t: t)
-    lines = []
-    for i, it in enumerate(d.items, 1):
-        mark = MARKS.get(it.status)
-        if it.status in ("ok", "check"):
-            lines.append(f"{i}. {it.ask}: {it.answer}" + (f" {mark}" if mark else ""))
-        else:
-            lines.append(f"{i}. {it.ask}: {mark}")
+    lines = [_line(d.subject)] if d.subject else []
+    lines += [_line(it, f"{i}. ") for i, it in enumerate(d.items, 1)]
     one = "\n\n".join(filter(None, ["\n".join(head), "<pre>" + html.escape("\n".join(lines)) + "</pre>"]))
     if _size(one) <= CHUNK:
         return [one]
@@ -188,12 +196,15 @@ class ApplyBot:
         self.client.add_event_handler(
             self.on_message, events.NewMessage(incoming=True, func=lambda e: e.is_private)
         )
-        # Few requests and the text matters: the main model, thinking harder
-        # (unless the provider takes no effort at all). Its own key, if
-        # given: the filter's usage stays apart.
-        self.llm = Classifier(cfg, api_key=cfg.apply_llm_api_key or None,
-                              effort="high" if cfg.llm_reasoning_effort else "", retries=1,
-                              fallback_model=cfg.llm_fallback_model or None)
+        # Few requests and the text matters: its own model if set (else the
+        # main one), thinking hard (unless a gateway set to take no effort),
+        # with time for it. Its own gateway key, if given: the filter's usage
+        # stays apart.
+        model = cfg.apply_llm_model or cfg.llm_model
+        effort = "high" if cfg.llm_reasoning_effort or anthropic_model(model) else ""
+        self.llm = Classifier(cfg, model=model, api_key=cfg.apply_llm_api_key or None, effort=effort,
+                              timeout=DRAFT_TIMEOUT, retries=1, fallback_model=cfg.llm_fallback_model or None,
+                              main_timeout=DRAFT_TIMEOUT)
         self.name: str | None = None  # the bot's @username, once started
         self.albums: dict[int, list] = {}  # grouped_id -> the parts arrived so far
         self.busy: set[tuple] = set()  # (uid, peer, msg_id) being written from a button

@@ -62,6 +62,9 @@ class Config:
     # Its own LLM API key, so the gateway's usage keeps the filter's cost
     # apart; empty: LLM_API_KEY.
     apply_llm_api_key: str
+    # Its model: few requests and the text matters, so maybe a stronger one;
+    # empty: the main model. Its fallback is LLM_FALLBACK_MODEL.
+    apply_llm_model: str
 
     state_dir: Path
 
@@ -72,8 +75,9 @@ class Config:
         model = os.environ.get("LLM_MODEL", "meta/muse-spark-1.3-contributor").strip()
         shadow = _shadow()
         fallback = os.environ.get("LLM_FALLBACK_MODEL", "").strip()
-        # The application bot uses the main model and its fallback.
-        main = (model, *([fallback] if fallback else []))
+        apply_token = os.environ.get("APPLY_BOT_TOKEN", "").strip()
+        apply_model = os.environ.get("APPLY_LLM_MODEL", "").strip()
+        main = (model, *([fallback] if fallback else []), *([apply_model] if apply_token and apply_model else []))
         claude = [m for m in (*main, *(s[0] for s in shadow)) if m.startswith("claude-")]
         other = [m for m in (*main, *(s[0] for s in shadow if not s[2])) if not m.startswith("claude-")]
         return cls(
@@ -88,7 +92,8 @@ class Config:
             llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "max").strip(),
             llm_shadow=shadow,
             llm_fallback_model=fallback,
-            apply_bot_token=os.environ.get("APPLY_BOT_TOKEN", "").strip(),
+            apply_bot_token=apply_token,
             apply_llm_api_key=os.environ.get("APPLY_LLM_API_KEY", "").strip(),
+            apply_llm_model=apply_model,
             state_dir=Path(state),
         )
