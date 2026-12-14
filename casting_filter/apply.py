@@ -202,8 +202,14 @@ class ApplyBot:
         # stays apart.
         model = cfg.apply_llm_model or cfg.llm_model
         effort = "high" if cfg.llm_reasoning_effort or anthropic_model(model) else ""
+        # The filter's fallback; if that is our own model, the filter's main
+        # one instead: asking the same model again only doubles the wait in
+        # an outage.
+        fallback = cfg.llm_fallback_model or None
+        if fallback == model:
+            fallback = cfg.llm_model if cfg.llm_model != model else None
         self.llm = Classifier(cfg, model=model, api_key=cfg.apply_llm_api_key or None, effort=effort,
-                              timeout=DRAFT_TIMEOUT, retries=1, fallback_model=cfg.llm_fallback_model or None,
+                              timeout=DRAFT_TIMEOUT, retries=1, fallback_model=fallback,
                               main_timeout=DRAFT_TIMEOUT)
         self.name: str | None = None  # the bot's @username, once started
         self.albums: dict[int, list] = {}  # grouped_id -> the parts arrived so far
