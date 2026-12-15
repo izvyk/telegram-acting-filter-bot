@@ -57,6 +57,9 @@ def _outage(e: BaseException) -> str | None:
     request, an unreadable reply), the same with any model."""
     if isinstance(e, NoCredit):
         return "long"
+    # The gateway's key budget spent: a 429 that won't pass by itself.
+    if getattr(e, "type", None) == "budget_exceeded":
+        return "long"
     if isinstance(e, Refused):
         return "short"
     if isinstance(e, (openai.APIConnectionError, anthropic.APIConnectionError,
