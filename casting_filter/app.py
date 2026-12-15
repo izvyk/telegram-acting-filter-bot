@@ -96,7 +96,7 @@ SHADOW_CONCURRENCY = 4  # shadow model requests at once, all models together
 # model that hangs can't pile them up in memory. Each fails after
 # SHADOW_TIMEOUT, not retried.
 SHADOW_BACKLOG = 200
-SHADOW_TIMEOUT = 90  # s
+SHADOW_TIMEOUT = 180  # s; an effort's slow answers count too
 # Failed classifications in a poll with none good, after which the model
 # isn't asked again until the next poll: a model that hangs (~9 min a
 # request) would otherwise hold the poll, and his warning, for an hour.
@@ -1137,14 +1137,16 @@ class App:
         mark = f"last_command:{self.cfg.bot_token.split(':')[0]}"
         member = uid == self.owner or self.store.is_member(uid)
         admin = uid != self.owner and self.is_admin(uid)
-        if not member and not admin:
+        if not member:
+            # An admin set on the server may join by an invite too: castings then.
             m = re.fullmatch(r"/start\s+(\S+)", text)
             if m and await self.join(ev, m.group(1)):
                 # Not again as a member's /start if catch_up replays it.
                 self.store.set(mark, str(max(ev.id, int(self.store.get(mark) or 0))))
                 return
-            log.info("message from %s, who is neither the owner nor invited", uid)
-            return
+            if not admin:
+                log.info("message from %s, who is neither the owner nor invited", uid)
+                return
         # catch_up replays the messages since the bot's session was last
         # saved (hourly): after a crash, a link and a /remove of the same
         # chat would replay as a rejoin. Marked before it is handled: a crash
@@ -1290,6 +1292,7 @@ class App:
         name = await _who(ev)
         num = self.store.add_member(ev.sender_id, name)
         self.store.delete(f"invite_link:{token}")  # one person per link
+        await self.set_menu(ev.sender_id)  # an admin's menu gets the member's commands
         log.info("user %s joined as %d", ev.sender_id, num)
         await ev.respond(
             "Привет! Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n"
@@ -1316,7 +1319,7 @@ class App:
     async def cmd_users(self, ev) -> None:
         members = self.store.members()
         server = ("Ещё список чатов может менять тот, кто держит сервер."
-                  if self.cfg.admin_ids - {uid for _, uid, _ in members} else "")
+                  if self.cfg.admin_ids - {self.owner, *(uid for _, uid, _ in members)} else "")
         if not members:
             await ev.respond("\n\n".join(filter(None, ["Кроме тебя, никого. Пригласить: /invite", server])))
             return
@@ -1986,7 +1989,8 @@ class App:
         if model_down:
             # A bad key, balance or model name won't pass by itself: say so
             # at once, once it repeats (one 403 can be a gateway's hiccup).
-            self.llm_fatal_polls = self.llm_fatal_polls + 1 if status in LLM_FATAL_STATUS else 0
+            fatal = status in LLM_FATAL_STATUS or getattr(error, "type", None) == "budget_exceeded"
+            self.llm_fatal_polls = self.llm_fatal_polls + 1 if fatal else 0
             await self.poll_failed(LLM_DOWN, f"model: {_describe(error)}",
                                    urgent=self.llm_fatal_polls >= 2, since=started)
         else:
@@ -2413,6 +2417,7 @@ class App:
     async def _shadow(self, shadow: Classifier, post: Post, uid: int, profile: str,
                       images: list[bytes], main: str, by: str = "") -> None:
         """A comparison model's verdict on the same request, to the log only."""
+        started = None
         try:
             async with self.shadow_sem:
                 started = time.monotonic()
@@ -2421,8 +2426,9 @@ class App:
         except asyncio.CancelledError:
             raise
         except Exception as e:
-            log.info("shadow %s %s/%s for %s: failed (main %s%s): %r",
-                     shadow.model, post.peer, post.msg_ids[0], uid, main, by, e)
+            took = time.monotonic() - started if started is not None else 0
+            log.info("shadow %s %s/%s for %s: failed after %.0fs (main %s%s): %r",
+                     shadow.model, post.peer, post.msg_ids[0], uid, took, main, by, e)
             return
         log.info("shadow %s %s/%s for %s: %s (main %s%s%s) [%s] %.0fs%s %s", shadow.model, post.peer,
                  post.msg_ids[0], uid, v.verdict, main, by, "" if v.verdict == main else ", DIFFERS",
