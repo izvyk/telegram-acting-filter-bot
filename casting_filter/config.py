@@ -41,7 +41,7 @@ class Config:
     llm_api_key: str
     anthropic_api_key: str
 
-    # The actor's numeric Telegram id: the only one the bot talks to.
+    # The actor's numeric Telegram id: the bot's owner.
     owner_id: int
 
     # LLM: a Claude model ("claude-...") through Anthropic's API, any other
@@ -67,6 +67,11 @@ class Config:
     apply_llm_model: str
 
     state_dir: Path
+
+    # ADMIN_IDS: numeric Telegram ids of people who may change the list of
+    # chats, set on the server (the owner can make invited users admins
+    # too, with /admin). They get no castings unless invited.
+    admin_ids: frozenset[int] = frozenset()
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -96,4 +101,5 @@ class Config:
             apply_llm_api_key=os.environ.get("APPLY_LLM_API_KEY", "").strip(),
             apply_llm_model=apply_model,
             state_dir=Path(state),
+            admin_ids=frozenset(int(x) for x in os.environ.get("ADMIN_IDS", "").replace(",", " ").split()),
         )

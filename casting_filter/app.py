@@ -143,6 +143,12 @@ MEMBER_COMMANDS = [
     ("status", "Что происходит"),
     ("maybe", "Присылать ли сомнительные кастинги"),
 ]
+# Admins (invited by the owner, or set on the server) may change the list too.
+LIST_COMMANDS = [
+    ("list", "Какие чаты я смотрю"),
+    ("add", "Добавить чат, где я уже есть, по названию"),
+    ("remove", "Перестать смотреть чат и выйти из него"),
+]
 
 HELP = """\
 Я смотрю чаты из своего списка и присылаю кастинги, которые могут тебе подойти \
@@ -156,6 +162,14 @@ HELP = """\
 /maybe — присылать ли сомнительные кастинги
 /invite — ссылка-приглашение: кастинги по своему профилю из этих же чатов
 /users — кого ты пригласил; /kick и номер — убрать
+/admin и номер из /users — разрешить или запретить ему менять список чатов
+Ссылка на чат, пост или папку — смотреть эти чаты"""
+
+ADMIN_HELP = """\
+Список чатов:
+/list — какие чаты я смотрю
+/remove и номера из /list — перестать смотреть чаты и выйти из них
+/add и название — добавить чат, где я уже есть
 Ссылка на чат, пост или папку — смотреть эти чаты"""
 
 MEMBER_HELP = """\
@@ -352,6 +366,15 @@ def _username(entity) -> str | None:
     if not name:
         name = next((u.username for u in getattr(entity, "usernames", None) or [] if u.active), None)
     return name
+
+
+async def _who(ev) -> str:
+    """The sender as people know them: "Name Surname (@user)"."""
+    sender = await ev.get_sender()
+    name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)]))
+    if username := getattr(sender, "username", None):
+        name = f"{name} (@{username})" if name else f"@{username}"
+    return name or str(ev.sender_id)
 
 
 def _readable(entity) -> bool:
@@ -651,6 +674,12 @@ class App:
 
     def profile_of(self, uid: int) -> str | None:
         return self.store.get("profile" if uid == self.owner else f"profile:{uid}")
+
+    def is_admin(self, uid: int) -> bool:
+        """Someone besides the owner who may change the list of chats: set on
+        the server, or an invited user the owner made one."""
+        return uid in self.cfg.admin_ids or (
+            self.store.get(f"admin:{uid}") is not None and self.store.is_member(uid))
 
     def audience(self) -> list[tuple[int, str]]:
         """(uid, profile) of everyone posts are checked for: the owner and the
@@ -985,14 +1014,10 @@ class App:
                         commands=[types.BotCommand(c, d) for c, d in MEMBER_COMMANDS],
                     )
                 )
-                # His own menu; a bot only knows him once he has written to it.
-                await self.bot(
-                    functions.bots.SetBotCommandsRequest(
-                        scope=types.BotCommandScopePeer(await self.bot.get_input_entity(self.owner)),
-                        lang_code="",
-                        commands=[types.BotCommand(c, d) for c, d in COMMANDS],
-                    )
-                )
+                # Their own menus: the owner's, the admins'.
+                admins = [u for _, u, _ in self.store.members() if self.is_admin(u)]
+                for uid in dict.fromkeys([self.owner, *admins, *self.cfg.admin_ids]):
+                    await self.set_menu(uid)
             except asyncio.CancelledError:
                 # stop() disconnected the bot under the request: a clean stop.
                 if not self.stopping:
@@ -1110,7 +1135,9 @@ class App:
         uid = ev.sender_id
         text = (ev.raw_text or "").strip()
         mark = f"last_command:{self.cfg.bot_token.split(':')[0]}"
-        if uid != self.owner and not self.store.is_member(uid):
+        member = uid == self.owner or self.store.is_member(uid)
+        admin = uid != self.owner and self.is_admin(uid)
+        if not member and not admin:
             m = re.fullmatch(r"/start\s+(\S+)", text)
             if m and await self.join(ev, m.group(1)):
                 # Not again as a member's /start if catch_up replays it.
@@ -1132,13 +1159,23 @@ class App:
         cmd, arg = (m.group(1).lower(), m.group(2).strip()) if m else ("", "")
         # Links hidden behind words count too (a forwarded list of chats).
         urls = " ".join(e.url for e in ev.message.entities or [] if isinstance(e, types.MessageEntityTextUrl))
+        lists = uid == self.owner or admin  # may change the list of chats
         try:
-            if cmd == "/profile":
+            changed = None  # an admin's change to the list, for the owner
+            if cmd == "/profile" and member:
                 await self.cmd_profile(ev, arg, uid)
-            elif cmd == "/maybe":
+            elif cmd == "/maybe" and member:
                 await self.cmd_maybe(ev, uid)
+            elif cmd == "/list" and lists:
+                await self.cmd_list(ev)
+            elif cmd == "/remove" and lists:
+                changed = await self.cmd_remove(ev, arg)
+            elif cmd == "/add" and lists and not LINK.search(f"{arg} {urls}"):
+                changed = await self.cmd_add(ev, arg)
+            elif cmd in ("", "/add") and lists and LINK.search(f"{text} {urls}"):
+                changed = await self.cmd_links(ev, f"{text} {urls}")
             elif uid != self.owner:
-                if cmd == "/status":
+                if cmd == "/status" and member:
                     await self.cmd_member_status(ev, uid)
                 else:
                     await self.cmd_member_start(ev, uid)
@@ -1148,18 +1185,17 @@ class App:
                 await self.cmd_users(ev)
             elif cmd == "/kick":
                 await self.cmd_kick(ev, arg)
+            elif cmd == "/admin":
+                await self.cmd_admin(ev, arg)
             elif cmd == "/status":
                 await self.cmd_status(ev)
-            elif cmd == "/list":
-                await self.cmd_list(ev)
-            elif cmd == "/remove":
-                await self.cmd_remove(ev, arg)
-            elif cmd == "/add" and not LINK.search(f"{arg} {urls}"):
-                await self.cmd_add(ev, arg)
-            elif cmd in ("", "/add") and LINK.search(f"{text} {urls}"):
-                await self.cmd_links(ev, f"{text} {urls}")
             else:  # /start, anything else
                 await self.cmd_start(ev)
+            if changed and uid != self.owner:
+                # His list: he hears of every change someone else makes.
+                if len(changed) > 3500:
+                    changed = changed[:3500].rsplit("\n", 1)[0] + "\n…"
+                await self.tell(f"list_change:{ev.id}", f"{await _who(ev)} изменил(а) список чатов.\n\n{changed}")
         except Exception as e:
             log.exception("handling %r failed", text[:50])
             await ev.respond(
@@ -1167,6 +1203,26 @@ class App:
                 f"Для него: {_describe(e)}",
                 parse_mode=None,
             )
+
+    async def set_menu(self, uid: int) -> None:
+        """The command menu someone sees: the owner's, an admin's, or the
+        invited users' default. A bot only knows a person once they have
+        written to it: until then, no menu of their own."""
+        if uid == self.owner:
+            commands = COMMANDS
+        elif self.is_admin(uid):
+            commands = (MEMBER_COMMANDS if self.store.is_member(uid) else []) + LIST_COMMANDS
+        else:
+            commands = None
+        try:
+            scope = types.BotCommandScopePeer(await self.bot.get_input_entity(uid))
+            if commands is None:
+                await self.bot(functions.bots.ResetBotCommandsRequest(scope=scope, lang_code=""))
+            else:
+                await self.bot(functions.bots.SetBotCommandsRequest(
+                    scope=scope, lang_code="", commands=[types.BotCommand(c, d) for c, d in commands]))
+        except Exception as e:
+            (log.warning if uid == self.owner else log.info)("command menu for %s: %r", uid, e)
 
     async def account(self) -> str:
         """The reader account, as the owner can find it: he adds it to closed chats, not the bot."""
@@ -1231,11 +1287,7 @@ class App:
             self.store.delete(f"invite_link:{token}")
             await ev.respond("Это приглашение устарело. Попроси новое.")
             return True
-        sender = await ev.get_sender()
-        name = " ".join(filter(None, [getattr(sender, "first_name", None), getattr(sender, "last_name", None)]))
-        if username := getattr(sender, "username", None):
-            name = f"{name} (@{username})" if name else f"@{username}"
-        name = name or str(ev.sender_id)
+        name = await _who(ev)
         num = self.store.add_member(ev.sender_id, name)
         self.store.delete(f"invite_link:{token}")  # one person per link
         log.info("user %s joined as %d", ev.sender_id, num)
@@ -1256,22 +1308,62 @@ class App:
             f"Ссылка для одного человека, действует {INVITE_TTL // 86400} дней:\n"
             f"https://t.me/{self.bot_name}?start={token}\n\n"
             "Кто по ней придёт, будет получать кастинги из этих же чатов по своему профилю. "
-            "Список чатов останется твоим: менять его может только ты. Кто пришёл: /users",
+            "Список чатов останется твоим: менять его можешь ты и те, кому ты разрешишь (/admin). "
+            "Кто пришёл: /users",
             parse_mode=None, link_preview=False,
         )
 
     async def cmd_users(self, ev) -> None:
         members = self.store.members()
+        server = ("Ещё список чатов может менять тот, кто держит сервер."
+                  if self.cfg.admin_ids - {uid for _, uid, _ in members} else "")
         if not members:
-            await ev.respond("Кроме тебя, никого. Пригласить: /invite")
+            await ev.respond("\n\n".join(filter(None, ["Кроме тебя, никого. Пригласить: /invite", server])))
             return
         lines = ["Кастинги получают, кроме тебя:"]
-        lines += [
-            f"{num}. {name}" + ("" if self.profile_of(uid) else " — профиль ещё пустой")
-            for num, uid, name in members
-        ]
-        lines += ["", f"Убрать: /kick и номер, например /kick {members[-1][0]}", "Пригласить ещё: /invite"]
+        for num, uid, name in members:
+            notes = [] if self.profile_of(uid) else ["профиль ещё пустой"]
+            if self.is_admin(uid):
+                notes.append("может менять список чатов")
+            lines.append(f"{num}. {name}" + (" — " + ", ".join(notes) if notes else ""))
+        lines += ["", f"Убрать: /kick и номер, например /kick {members[-1][0]}",
+                  f"Разрешить или запретить менять список чатов: /admin и номер, например /admin {members[-1][0]}",
+                  "Пригласить ещё: /invite"]
+        if server:
+            lines += ["", server]
         await ev.respond("\n".join(lines), parse_mode=None)
+
+    async def cmd_admin(self, ev, arg: str) -> None:
+        """Lets an invited user change the list of chats, or no longer."""
+        if not re.fullmatch(r"\d{1,9}", arg):
+            await ev.respond("Напиши /admin и номер из /users, например: /admin 1")
+            return
+        row = next(((uid, name) for num, uid, name in self.store.members() if num == int(arg)), None)
+        if row is None:
+            await ev.respond("Такого номера нет. Список: /users")
+            return
+        uid, name = row
+        if uid in self.cfg.admin_ids:
+            await ev.respond(f"{name} может менять список чатов по настройке сервера, "
+                             "отменить это может только тот, кто держит сервер.", parse_mode=None)
+            return
+        if self.store.get(f"admin:{uid}") is None:
+            self.store.set(f"admin:{uid}", "1")
+            log.info("user %s may change the list now", uid)
+            text = (f"{name} теперь может менять список чатов: добавлять и убирать. "
+                    f"Обо всех изменениях я тебе скажу. Запретить: /admin {arg}")
+            told = "Теперь ты можешь менять список чатов, которые я смотрю.\n\n" + ADMIN_HELP
+        else:
+            self.store.delete(f"admin:{uid}")
+            log.info("user %s may no longer change the list", uid)
+            text = f"{name} больше не может менять список чатов."
+            told = "Менять список чатов ты больше не можешь."
+        await self.set_menu(uid)
+        await ev.respond(text, parse_mode=None)
+        try:
+            await self.bot.send_message(uid, told, parse_mode=None)
+        except Exception as e:
+            log.info("telling %s about /admin: %r", uid, e)
 
     async def cmd_kick(self, ev, arg: str) -> None:
         if not re.fullmatch(r"\d{1,9}", arg):
@@ -1285,6 +1377,8 @@ class App:
         self.store.delete(f"profile:{uid}")
         self.store.delete(f"no_maybe:{uid}")
         self.store.delete(f"anketa:{uid}")
+        self.store.delete(f"admin:{uid}")
+        await self.set_menu(uid)
         # Messages to them still on their way would hold their posts (give_up).
         for k in [k for k in self.sending if k.endswith(f":{uid}") and k.startswith(("hit:", "unchecked:"))]:
             del self.sending[k]
@@ -1292,11 +1386,19 @@ class App:
         await ev.respond(f"{name} больше не получает кастинги.", parse_mode=None)
 
     async def cmd_member_start(self, ev, uid: int) -> None:
+        if not self.store.is_member(uid):  # an admin set on the server
+            await self.set_menu(uid)  # the bot may not have known them at its start
+            await ev.respond("Привет! Ты можешь менять список чатов, которые я смотрю. "
+                             "Кастинги я тебе не присылаю.\n\n" + ADMIN_HELP, parse_mode=None)
+            return
         if not self.profile_of(uid):
             text = "Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n" + PROFILE_HOWTO
         else:
             text = "Привет!"
-        await ev.respond(text + "\n\n" + MEMBER_HELP, parse_mode=None)
+        text += "\n\n" + MEMBER_HELP
+        if self.is_admin(uid):
+            text += "\n\n" + ADMIN_HELP
+        await ev.respond(text, parse_mode=None)
 
     async def cmd_member_status(self, ev, uid: int) -> None:
         lines = ["Профиль: есть" if self.profile_of(uid) else "Профиль: пусто, нужен /profile"]
@@ -1387,24 +1489,28 @@ class App:
         for chunk in _chunks("\n".join(lines)):
             await ev.respond(chunk, parse_mode=None, link_preview=False)
 
-    async def cmd_remove(self, ev, arg: str) -> None:
+    async def cmd_remove(self, ev, arg: str) -> str | None:
+        """The reply, if any chat was removed."""
         # Numbers only: in a pasted /list line ("39. Кастинги 18+") every
         # number would be a chat to leave, and leaving a closed one can't be undone.
         found = re.findall(r"\d+", arg)
         if not found or not re.fullmatch(r"[\d\s,;]+", arg):
             await ev.respond("Напиши только номера из /list, например: /remove 39 41")
-            return
+            return None
         # A number too long for SQLite is in no list.
         nums = list(dict.fromkeys(int(n) for n in found if len(n) <= 9))
         too_long = [n for n in found if len(n) > 9]
         if not await self._connected(ev):
-            return
+            return None
         async with self.list_lock:
-            parts = await self._remove(nums, too_long)
-        for chunk in _chunks("\n\n".join(parts)):
+            parts, changed = await self._remove(nums, too_long)
+        text = "\n\n".join(parts)
+        for chunk in _chunks(text):
             await ev.respond(chunk, parse_mode=None)
+        return text if changed else None
 
-    async def _remove(self, nums: list[int], unknown: list[str]) -> list[str]:
+    async def _remove(self, nums: list[int], unknown: list[str]) -> tuple[list[str], bool]:
+        """The reply's parts, and whether any chat was removed."""
         dialogs: dict[int, object] | None = None
         left, removed, failed = [], [], []
         for num in nums:
@@ -1446,20 +1552,20 @@ class App:
             parts.append("Не получилось, чат остался в списке:\n" + "\n".join(failed))
         if unknown:
             parts.append("Таких номеров в списке нет: " + ", ".join(unknown) + ". Список: /list")
-        return parts
+        return parts, bool(left or removed)
 
-    async def cmd_add(self, ev, arg: str) -> None:
+    async def cmd_add(self, ev, arg: str) -> str | None:
         """A chat the account is already in, by its name: small groups have no
-        links to their posts."""
+        links to their posts. The reply, if the list changed."""
         if not arg:
             await ev.respond(
                 "Напиши /add и название чата, в котором я уже есть, например: /add Кастинги СПб\n\n"
                 + await self.add_howto(),
                 parse_mode=None,
             )
-            return
+            return None
         if not await self._connected(ev):
-            return
+            return None
         async with self.list_lock:
             query = arg.casefold()
             found = [
@@ -1485,11 +1591,14 @@ class App:
             if r.new or r.back:
                 self.wake.set()  # its cursor starts now, not at the next poll
             await ev.respond(r.report(), parse_mode=None)
+            return r.report() if r.new or r.back else None
+        return None
 
-    async def cmd_links(self, ev, text: str) -> None:
-        """Every chat the links in the message lead to: joined if needed, added to the list."""
+    async def cmd_links(self, ev, text: str) -> str | None:
+        """Every chat the links in the message lead to: joined if needed, added
+        to the list. The reply, if the list changed or a join is requested."""
         if not await self._connected(ev):
-            return
+            return None
         links: dict[tuple[str, str], str] = {}  # (kind, value) -> the link as written
         for m in LINK.finditer(text):
             kind, value = next((k, v) for k, v in m.groupdict().items() if v)
@@ -1527,6 +1636,7 @@ class App:
             self.wake.set()  # their cursors start now, not at the next poll
         for chunk in _chunks(r.report()):
             await ev.respond(chunk, parse_mode=None, link_preview=False)
+        return r.report() if r.new or r.back or r.requested else None
 
     async def _connected(self, ev) -> bool:
         connected = await self.authorized_now()
@@ -2262,12 +2372,14 @@ class App:
 
         async def one(uid: int, profile: str) -> None:
             async with self.llm_sem:
+                started = time.monotonic()
                 v = await self.llm.classify(profile, post.text, images)
+                took = time.monotonic() - started
             self.progress()  # a model call may take minutes: not a hang
             self.store.add_verdict(v.verdict, self._stat_id(uid))
             by = f" by {v.model}" if v.model and v.model != self.llm.model else ""  # the fallback
-            log.info("%s/%s for %s: %s (%s) [%s]%s", getattr(post.entity, "title", post.peer),
-                     post.msg_ids[0], uid, v.verdict, v.reason, _tokens(v), by)
+            log.info("%s/%s for %s: %s (%s) [%s] %.0fs%s", getattr(post.entity, "title", post.peer),
+                     post.msg_ids[0], uid, v.verdict, v.reason, _tokens(v), took, by)
             self.verdicts[(post.peer, post.msg_ids[0], uid)] = v
             for shadow in self.shadows:
                 if len(self.shadow_tasks) >= SHADOW_BACKLOG:
@@ -2303,16 +2415,18 @@ class App:
         """A comparison model's verdict on the same request, to the log only."""
         try:
             async with self.shadow_sem:
+                started = time.monotonic()
                 v = await shadow.classify(profile, post.text, images)
+                took = time.monotonic() - started
         except asyncio.CancelledError:
             raise
         except Exception as e:
             log.info("shadow %s %s/%s for %s: failed (main %s%s): %r",
                      shadow.model, post.peer, post.msg_ids[0], uid, main, by, e)
             return
-        log.info("shadow %s %s/%s for %s: %s (main %s%s%s) [%s]%s %s", shadow.model, post.peer,
+        log.info("shadow %s %s/%s for %s: %s (main %s%s%s) [%s] %.0fs%s %s", shadow.model, post.peer,
                  post.msg_ids[0], uid, v.verdict, main, by, "" if v.verdict == main else ", DIFFERS",
-                 _tokens(v), " text-only" if v.text_only else "", v.reason)
+                 _tokens(v), took, " text-only" if v.text_only else "", v.reason)
 
     async def _images(self, post: Post) -> list[bytes]:
         """Photos only, at most ~1 MB each; videos and files are never downloaded."""

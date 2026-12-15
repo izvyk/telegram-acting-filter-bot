@@ -78,9 +78,10 @@ in
         File with the secrets, one VAR=value per line: TG_API_ID, TG_API_HASH
         (my.telegram.org), BOT_TOKEN (@BotFather), LLM_API_KEY (the gateway's)
         and/or ANTHROPIC_API_KEY (for a "claude-..." model), and OWNER_ID:
-        the actor's numeric Telegram id (@userinfobot shows it), the only one
-        the bot talks to. Not a secret, but it identifies a person, so it
-        stays out of the Nix config.
+        the actor's numeric Telegram id (@userinfobot shows it). Optionally
+        ADMIN_IDS: ids of others who may change the list of chats. Not
+        secrets, but they identify people, so they stay out of the Nix
+        config.
       '';
     };
 
