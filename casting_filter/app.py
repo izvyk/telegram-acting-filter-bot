@@ -216,7 +216,7 @@ ADD_HOWTO = """\
 
 NOT_CONNECTED = (
     "Я сейчас не подключён к Telegram, поэтому не вижу чаты. "
-    "Напиши тому, кто держит сервер."
+    "Напиши админу сервера."
 )
 
 # What the owner is told when posts are not being checked. He doesn't see
@@ -225,10 +225,10 @@ NOT_CONNECTED = (
 # headlines are also the keys of what he was told (trouble_told).
 LLM_DOWN = (
     "Модель, которая проверяет посты, сейчас не работает, поэтому новые посты я "
-    "пока не проверяю. Напиши тому, кто держит сервер."
+    "пока не проверяю. Напиши админу сервера."
 )
-TROUBLE_PART = "Что-то сломалось: часть постов я сейчас не проверяю. Напиши тому, кто держит сервер."
-TROUBLE_ALL = "Что-то сломалось: я сейчас вообще не проверяю посты. Напиши тому, кто держит сервер."
+TROUBLE_PART = "Что-то сломалось: часть постов я сейчас не проверяю. Напиши админу сервера."
+TROUBLE_ALL = "Что-то сломалось: я сейчас вообще не проверяю посты. Напиши админу сервера."
 NOT_LOST = f"Посты не потеряются, если всё заработает в течение {MAX_AGE // 86400} дней."
 RECOVERED = "Всё снова работает. Отложенные посты проверяю."
 UNBLOCKED = (
@@ -850,7 +850,7 @@ class App:
                 key = f"trouble:{start}:{headline}:{named}"
                 text = (
                     "Ещё не проверяю посты из чатов:\n" + _channel_lines(fresh)
-                    + f"\n\nДля того, кто держит сервер: {_channel_details(fresh)}"
+                    + f"\n\nДля админа сервера: {_channel_details(fresh)}"
                 )
             else:
                 if not urgent and now - start < TROUBLE_WARN:
@@ -859,7 +859,7 @@ class App:
                 text = (
                     headline + (f" {NOT_LOST}" if not_lost else "")
                     + (f"\n\nЧаты:\n{_channel_lines(fresh)}" if fresh else "")
-                    + "\n\nДля того, кто держит сервер: "
+                    + "\n\nДля админа сервера: "
                     + (_channel_details(fresh) if fresh else detail)
                 )
             if key not in self.sending and not await self.bot_reachable():
@@ -1201,7 +1201,7 @@ class App:
         except Exception as e:
             log.exception("handling %r failed", text[:50])
             await ev.respond(
-                "Что-то сломалось, команду я не выполнил. Напиши тому, кто держит сервер.\n\n"
+                "Что-то сломалось, команду я не выполнил. Напиши админу сервера.\n\n"
                 f"Для него: {_describe(e)}",
                 parse_mode=None,
             )
@@ -1238,7 +1238,7 @@ class App:
                     self.account_name = f"«{name}»"
             except Exception as e:
                 log.warning("reading the reader account's name: %r", e)
-        return self.account_name or "(какой именно, знает тот, кто держит сервер)"
+        return self.account_name or "(какой именно, знает админ сервера)"
 
     async def add_howto(self) -> str:
         return ADD_HOWTO.format(account=await self.account())
@@ -1318,7 +1318,7 @@ class App:
 
     async def cmd_users(self, ev) -> None:
         members = self.store.members()
-        server = ("Ещё список чатов может менять тот, кто держит сервер."
+        server = ("Ещё список чатов может менять админ сервера."
                   if self.cfg.admin_ids - {self.owner, *(uid for _, uid, _ in members)} else "")
         if not members:
             await ev.respond("\n\n".join(filter(None, ["Кроме тебя, никого. Пригласить: /invite", server])))
@@ -1348,7 +1348,7 @@ class App:
         uid, name = row
         if uid in self.cfg.admin_ids:
             await ev.respond(f"{name} может менять список чатов по настройке сервера, "
-                             "отменить это может только тот, кто держит сервер.", parse_mode=None)
+                             "отменить это может только админ сервера.", parse_mode=None)
             return
         if self.store.get(f"admin:{uid}") is None:
             self.store.set(f"admin:{uid}", "1")

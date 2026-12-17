@@ -278,7 +278,7 @@ class ApplyBot:
         except Exception as e:
             # Not the text: it may be the form, with a name and a phone.
             log.exception("application bot: handling %s failed", cmd or "a message")
-            await ev.respond(f"Что-то сломалось, команду я не выполнил. Для того, кто держит сервер: "
+            await ev.respond(f"Что-то сломалось, команду я не выполнил. Для админа сервера: "
                              f"{_describe(e)}", parse_mode=None)
 
     async def cmd_start(self, ev, uid: int) -> None:
