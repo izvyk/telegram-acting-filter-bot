@@ -2383,7 +2383,7 @@ class App:
             self.store.add_verdict(v.verdict, self._stat_id(uid))
             by = f" by {v.model}" if v.model and v.model != self.llm.model else ""  # the fallback
             log.info("%s/%s for %s: %s (%s) [%s] %.0fs%s", getattr(post.entity, "title", post.peer),
-                     post.msg_ids[0], uid, v.verdict, v.reason, _tokens(v), took, by)
+                     post.msg_ids[0], uid, v.verdict, v.reason or v.odds, _tokens(v), took, by)
             self.verdicts[(post.peer, post.msg_ids[0], uid)] = v
             for shadow in self.shadows:
                 if len(self.shadow_tasks) >= SHADOW_BACKLOG:
@@ -2432,7 +2432,7 @@ class App:
             return
         log.info("shadow %s %s/%s for %s: %s (main %s%s%s) [%s] %.0fs%s %s", shadow.model, post.peer,
                  post.msg_ids[0], uid, v.verdict, main, by, "" if v.verdict == main else ", DIFFERS",
-                 _tokens(v), took, " text-only" if v.text_only else "", v.reason)
+                 _tokens(v), took, " text-only" if v.text_only else "", v.reason or v.odds)
 
     async def _images(self, post: Post) -> list[bytes]:
         """Photos only, at most ~1 MB each; videos and files are never downloaded."""

@@ -26,7 +26,8 @@ let
     "2a0a:f280::/32"
   ];
 
-  # https://www.cloudflare.com/ips/ : api.haimaker.ai is behind Cloudflare.
+  # https://www.cloudflare.com/ips/ : api.haimaker.ai and openrouter.ai (decision
+  # models) are behind Cloudflare.
   # An IP filter can't tell one Cloudflare site from another (that's SNI);
   # what it does guarantee is no LAN, tailnet or local services.
   cloudflareIPs = [
@@ -76,8 +77,9 @@ in
       type = lib.types.path;
       description = ''
         File with the secrets, one VAR=value per line: TG_API_ID, TG_API_HASH
-        (my.telegram.org), BOT_TOKEN (@BotFather), LLM_API_KEY (the gateway's)
-        and/or ANTHROPIC_API_KEY (for a "claude-..." model), and OWNER_ID:
+        (my.telegram.org), BOT_TOKEN (@BotFather), LLM_API_KEY (the gateway's),
+        ANTHROPIC_API_KEY (for a "claude-..." model) and/or DECISION_API_KEY
+        (OpenRouter's, for a decision model), and OWNER_ID:
         the actor's numeric Telegram id (@userinfobot shows it). Optionally
         ADMIN_IDS: ids of others who may change the list of chats. Not
         secrets, but they identify people, so they stay out of the Nix
@@ -94,7 +96,7 @@ in
       description = ''
         Other environment variables, see casting_filter/config.py:
         LLM_BASE_URL, LLM_MODEL, LLM_REASONING_EFFORT, LLM_SHADOW_MODELS,
-        LOG_LEVEL.
+        LLM_FALLBACK_MODEL, DECISION_BASE_URL, LOG_LEVEL.
       '';
     };
   };
