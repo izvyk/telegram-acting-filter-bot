@@ -68,6 +68,10 @@ def _outage(e: BaseException) -> str | None:
     if isinstance(e, (openai.APIStatusError, anthropic.APIStatusError)):
         if e.status_code in LONG_OUTAGE:
             return "long"
+        # A gateway that dropped the model answers 400, not 404 (Haimaker,
+        # 17.12.2026: "Model '...' not found"): no request of ours passes.
+        if e.status_code == 400 and re.search(r"\bmodel\b.*\bnot found\b", str(e), re.I | re.S):
+            return "long"
         if e.status_code >= 500:
             return "short"
     return None
