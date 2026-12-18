@@ -9,7 +9,11 @@ date, the profile, the post, its images) and nine questions. For each rule a
 "excluded"; a second yes/no opinion on dates and pay, the two the model
 slips on most; one overall yes/maybe/no. Nothing asks the model how sure it
 is: the probabilities are that. What to send is the person's: the profile
-decides, the questions only say how to read a post and a profile."""
+decides, the questions only say how to read a post and a profile.
+
+The model answers the questions in the sorted order of their ids, and an
+answer depends on the ones before it: don't rename the ids without
+measuring again."""
 
 import datetime as dt
 
@@ -205,3 +209,4 @@ def verdict(reply: dict) -> tuple[str, str]:
     if not_no < NO_BELOW:
         return "no", odds
     return ("yes" if yes >= YES_FROM else "maybe"), odds
+

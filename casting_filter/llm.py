@@ -14,7 +14,7 @@ import openai
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
-from . import decision
+from . import decision, repeats
 from .config import Config
 
 log = logging.getLogger(__name__)
@@ -167,7 +167,7 @@ SAME_PROMPT = """\
 описание съёмки или её концепции, совпадающие фразы) и ничто в них друг другу не \
 противоречит, это тот же кастинг, даже когда в одном из них нет даты или другой \
 подробности. Разные кастинги — когда указанное расходится: \
-другая дата, другой проект, роль, которой в присланном не было, другие требования \
+другая дата (если это не явная опечатка), другой проект, роль, которой в присланном не было, другие требования \
 (пол, возраст). Тот же контакт, агентство или та же оплата сами по себе ничего \
 не значат: у одного кастинг-директора много разных кастингов. Если совпадает \
 только общее ("клип", "массовка", город, пол и возраст, контакт, оплата) или ты не уверен, \
@@ -478,13 +478,29 @@ class Classifier:
         reply, _, _ = await self._writer()._chat(system, text, images)
         return _draft(reply)
 
-    async def same_as(self, text: str, recent: list[str]) -> tuple[int | None, bool]:
+    async def same_as(self, text: str, recent: list[str],
+                      date: dt.datetime | None = None) -> tuple[int | None, bool]:
         """Whether a post is the same casting as one of recent ones: its
-        index in recent (or None), and whether the new one is better."""
+        index in recent (or None), and whether the new one is better. A
+        decision model asks /decisions (its fallback answers in an outage),
+        any other model writes it (SAME_PROMPT)."""
+        if self.decision:
+            async def mine():
+                body = repeats.body(recent, text, date, self.model)
+                reply = await self.client.post("/decisions", body=body, cast_to=object)
+                try:
+                    index, better, odds = repeats.answer(reply, len(recent))
+                except (KeyError, TypeError, ValueError, AttributeError) as e:
+                    raise ValueError(f"unreadable decision reply ({e!r}): {reply!r:.300}") from None
+                log.info("repeat check by %s: %s", self.model, odds)
+                return index, better
+
+            result, _ = await self._guarded(mine, lambda fb: fb.same_as(text, recent, date))
+            return result
         # A post's own text can't close or open a tag.
         clean = [re.sub(r"</?post\b", "post", t, flags=re.I) for t in recent]
         listed = "\n\n".join(f'<post id="{i}">\n{t}\n</post>' for i, t in enumerate(clean, 1))
-        reply, _, _ = await self._writer()._chat(SAME_PROMPT.format(recent=listed), text, [])
+        reply, _, _ = await self._chat(SAME_PROMPT.format(recent=listed), text, [])
         data = _json(reply)
         same = data.get("same")
         if same is None or isinstance(same, bool) or not str(same).strip().isdigit():

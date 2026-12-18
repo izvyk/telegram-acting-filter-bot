@@ -87,7 +87,7 @@ COPY_DROP = (types.MessageEntityCustomEmoji, types.MessageEntityMentionName, typ
 # between: the last few, which keeps the extra model call small.
 SAME_WINDOW = 3 * 86400  # s
 SAME_RECENT = 3
-SAME_TEXT = 700  # chars of a sent post kept to compare with
+SAME_TEXT = 700  # chars of a sent post kept to compare with (repeats.INTRO says so)
 SAME_MIN_TEXT = 40  # chars; shorter posts (a photo, "актуально") aren't compared
 # A bot may delete its messages only this long after sending: an older one
 # can't be replaced by a better copy, so both stay.
@@ -2636,7 +2636,8 @@ class App:
                 if recent:
                     try:
                         async with self.llm_sem:
-                            same, better = await self.llm.same_as(post.text[:SAME_TEXT], [t for *_, t in recent])
+                            same, better = await self.llm.same_as(post.text[:SAME_TEXT], [t for *_, t in recent],
+                                                                  post.date)
                     except Exception as e:
                         log.warning("same-casting check for %s/%s failed, sending: %r",
                                     post.peer, post.msg_ids[0], e)
