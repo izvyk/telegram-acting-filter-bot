@@ -206,6 +206,10 @@ def _parse(raw: str) -> Verdict:
     return Verdict(verdict, str(data.get("reason", "")).strip())
 
 
+def _refused(answer) -> bool:
+    return isinstance(answer, dict) and answer.get("type") == "refusal"
+
+
 def _decision(data) -> Verdict:
     """The verdict from a /decisions reply (see decision.py)."""
     answers = data.get("answers") if isinstance(data, dict) else None
@@ -465,7 +469,8 @@ class Classifier:
             return v
 
     def _writer(self) -> "Classifier":
-        """Who answers in text: a decision model writes none, so its fallback."""
+        """Who writes a draft: a decision model writes no text, so its
+        fallback (config keeps the application bot off decision models)."""
         if not self.decision:
             return self
         if self.fallback is None or self.fallback.decision:
@@ -478,24 +483,33 @@ class Classifier:
         reply, _, _ = await self._writer()._chat(system, text, images)
         return _draft(reply)
 
-    async def same_as(self, text: str, recent: list[str],
-                      date: dt.datetime | None = None) -> tuple[int | None, bool]:
+    async def same_as(self, text: str, recent: list[str], date: dt.datetime | None = None,
+                      tag: str = "") -> tuple[int | None, bool]:
         """Whether a post is the same casting as one of recent ones: its
         index in recent (or None), and whether the new one is better. A
         decision model asks /decisions (its fallback answers in an outage),
-        any other model writes it (SAME_PROMPT)."""
+        any other model writes it (SAME_PROMPT). tag: the post and person,
+        for the log."""
         if self.decision:
             async def mine():
                 body = repeats.body(recent, text, date, self.model)
                 reply = await self.client.post("/decisions", body=body, cast_to=object)
+                answers = reply.get("answers") if isinstance(reply, dict) else None
+                if isinstance(answers, dict) and _refused(answers.get("same")) or (
+                        isinstance(answers, dict)
+                        and all(_refused(answers.get(f"rel{i}")) for i in range(1, len(recent) + 1))):
+                    # As in classify: a refusal goes to the fallback.
+                    raise Refused("the model refused the repeat check")
                 try:
                     index, better, odds = repeats.answer(reply, len(recent))
                 except (KeyError, TypeError, ValueError, AttributeError) as e:
-                    raise ValueError(f"unreadable decision reply ({e!r}): {reply!r:.300}") from None
-                log.info("repeat check by %s: %s", self.model, odds)
+                    raise ValueError(f"unreadable decision reply: {e!r}") from None
+                log.info("repeat check %s by %s: %s", tag, self.model, odds)
                 return index, better
 
-            result, _ = await self._guarded(mine, lambda fb: fb.same_as(text, recent, date))
+            result, model = await self._guarded(mine, lambda fb: fb.same_as(text, recent, date, tag))
+            if model != self.model:
+                log.info("repeat check %s by %s: %s", tag, model, result)
             return result
         # A post's own text can't close or open a tag.
         clean = [re.sub(r"</?post\b", "post", t, flags=re.I) for t in recent]

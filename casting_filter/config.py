@@ -96,7 +96,8 @@ class Config:
         if apply_token and _decision(apply_model or model):
             raise SystemExit("APPLY_LLM_MODEL must be a model that writes text, not a decision model")
         if _decision(model) and not fallback:
-            raise SystemExit("a decision model as LLM_MODEL needs LLM_FALLBACK_MODEL: it checks for repeats")
+            raise SystemExit("a decision model as LLM_MODEL needs LLM_FALLBACK_MODEL: a model that writes "
+                             "answers for it in an outage and writes texts")
         main = (model, *fallback.split(), *([apply_model] if apply_token and apply_model else []))
         every = (*main, *(s[0] for s in shadow))
         claude = [m for m in every if m.startswith("claude-")]

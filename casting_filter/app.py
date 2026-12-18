@@ -2637,7 +2637,7 @@ class App:
                     try:
                         async with self.llm_sem:
                             same, better = await self.llm.same_as(post.text[:SAME_TEXT], [t for *_, t in recent],
-                                                                  post.date)
+                                                                  post.date, f"{post.peer}/{post.msg_ids[0]} for {uid}")
                     except Exception as e:
                         log.warning("same-casting check for %s/%s failed, sending: %r",
                                     post.peer, post.msg_ids[0], e)

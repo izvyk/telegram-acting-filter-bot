@@ -1,12 +1,12 @@
 """The repeat check with a decision model (google/gemini-decision-2 through
 OpenRouter's /decisions): one request per new post, the verdict computed in
-code. Designed and measured in results_same.md, December 2026: 107 of 110
+code. Designed and measured offline in December 2026: 107 of 110
 labeled cases right (one choice question alone: 105); of 15 real repeats
 edited to another shoot day none is taken for a repeat (one choice question
 alone takes 9 of them for repeats).
 
-    body(recent_texts, new_text, date, model=...) -> the /decisions request
-    answer(reply) -> (index into recent_texts or None, better, odds for the log)
+    body(recent_texts, new_text, date, model) -> the /decisions request
+    answer(reply, n) -> (index into recent_texts or None, better, odds for the log)
 
 The request: an introduction, the calendar of the new post's day, the sent
 posts in <post id="N"> tags, the new post. The questions:

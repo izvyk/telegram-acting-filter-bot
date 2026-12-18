@@ -209,4 +209,3 @@ def verdict(reply: dict) -> tuple[str, str]:
     if not_no < NO_BELOW:
         return "no", odds
     return ("yes" if yes >= YES_FROM else "maybe"), odds
-
