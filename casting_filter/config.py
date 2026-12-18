@@ -64,7 +64,7 @@ class Config:
     # verdicts are logged, never acted on. (model, reasoning effort, API key)
     llm_shadow: tuple[tuple[str, str, str], ...]
     # Asked instead when the main model is out of order (Anthropic's credits
-    # spent, an outage); empty: none.
+    # spent, an outage); empty: none. Several, space-separated: a chain.
     llm_fallback_model: str
     # The application bot's token (@BotFather); empty: no application bot.
     apply_bot_token: str
@@ -88,16 +88,16 @@ class Config:
         state = os.environ.get("STATE_DIRECTORY") or "state"
         model = os.environ.get("LLM_MODEL", "meta/muse-spark-1.3-contributor").strip()
         shadow = _shadow()
-        fallback = os.environ.get("LLM_FALLBACK_MODEL", "").strip()
+        fallback = " ".join(os.environ.get("LLM_FALLBACK_MODEL", "").replace(",", " ").split())
         apply_token = os.environ.get("APPLY_BOT_TOKEN", "").strip()
         apply_model = os.environ.get("APPLY_LLM_MODEL", "").strip()
-        if _decision(fallback):
+        if any(_decision(m) for m in fallback.split()):
             raise SystemExit("LLM_FALLBACK_MODEL can't be a decision model: it writes the texts a decision model can't")
         if apply_token and _decision(apply_model or model):
             raise SystemExit("APPLY_LLM_MODEL must be a model that writes text, not a decision model")
         if _decision(model) and not fallback:
             raise SystemExit("a decision model as LLM_MODEL needs LLM_FALLBACK_MODEL: it checks for repeats")
-        main = (model, *([fallback] if fallback else []), *([apply_model] if apply_token and apply_model else []))
+        main = (model, *fallback.split(), *([apply_model] if apply_token and apply_model else []))
         every = (*main, *(s[0] for s in shadow))
         claude = [m for m in every if m.startswith("claude-")]
         decision = [m for m in every if _decision(m)]

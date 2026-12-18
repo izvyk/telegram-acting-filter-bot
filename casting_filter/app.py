@@ -14,10 +14,11 @@ Leaning towards sending: a missed casting is worse than an extra message.
 
 import asyncio
 import contextvars
+import copy
 import datetime as dt
 import getpass
 import hashlib
-import html
+import io
 import logging
 import os
 import re
@@ -71,7 +72,15 @@ HOLD_MAX = 6 * 3600  # s; a post failing this long while others work is sent unc
 MAX_FAILS_PER_POLL = 3  # failed posts per channel per poll; the rest wait for the next poll
 MAX_IMAGES = 3  # per post, for the model
 MAX_PHOTO_BYTES = 1_000_000  # the largest JPEG size of a photo we download
-EXCERPT = 900  # chars of the post quoted in the bot's message
+# A casting goes out as a copy of the post: its photos (an album holds 10)
+# and its text with its formatting, then the chat's name linked to the post.
+# Telegram's limits, with a margin for its own counting.
+COPY_IMAGES = 10
+CAPTION_MAX = 1000  # a photo's caption may have 1024
+TEXT_MAX = 4000  # a message may have 4096
+# Formatting a bot can't send: custom emoji (their plain emoji stay) and
+# mentions by user id.
+COPY_DROP = (types.MessageEntityCustomEmoji, types.MessageEntityMentionName, types.InputMessageEntityMentionName)
 # A casting sent within this long, among the last SAME_RECENT sent to a
 # person, isn't sent again: the model is asked if a new hit is one of them.
 # Copies come in a batch, close together, but other castings can come in
@@ -83,7 +92,6 @@ SAME_MIN_TEXT = 40  # chars; shorter posts (a photo, "актуально") aren'
 # A bot may delete its messages only this long after sending: an older one
 # can't be replaced by a better copy, so both stay.
 REPLACE_MAX = 47 * 3600  # s
-MAX_REASON = 500  # chars of the model's reason; a message may have 4096
 AUTH_CHECK_TIMEOUT = 15  # s; /start and /status don't wait longer
 NOTIFY_TIMEOUT = 60  # s; a message to the owner that takes longer counts as not sent
 APPLY_START_TIMEOUT = 60  # s; the application bot not up by then is left out
@@ -189,16 +197,25 @@ INVITE_TTL = 7 * 86400  # s; an /invite link not used by then no longer works
 
 PROFILE_HOWTO = """\
 Пришли /profile и дальше текст целиком, своими словами. Я учитываю только то, что \
-в нём написано, и ничего не додумываю. В первую очередь напиши:
-• пол, игровой возраст, рост, внешность, типаж;
-• в каком городе ищешь кастинги и готов ли ездить в другие;
-• что присылать, а что не надо (например, массовку или бесплатные съёмки), и \
-насколько строго отбирать: присылать сомнительное или только то, что точно подходит.
-Можно добавить навыки, опыт и всё, что поможет отбору. Например:
+в нём написано, и ничего не додумываю. Напиши:
+• кто ты: пол, возраст, игровой возраст, рост, внешность, особенности (брекеты, тату);
+• в каком городе ищешь работу и готов ли ездить в другие;
+• что присылать, а что не надо, и сколько должны платить;
+• когда занят: каждую дату на своей строке, числом (20.12), а не «завтра», со временем \
+и условием, если оно есть;
+• насколько строго отбирать: присылать сомнительное или только то, что точно подходит.
+Например:
 
-/profile Парень, играю 18–25. Рост 180, шатен, карие глаза, славянская \
-внешность. Ищу кастинги в Москве и Подмосковье, в другие города не езжу. \
-Умею кататься на скейте, английский B2. Массовку не присылай."""
+/profile Девушка, 24 года, игровой возраст 20-28. Рост 168, шатенка, глаза карие. \
+На запястье тату.
+Живу в Москве, по Подмосковью езжу, в другие города - только если дорогу оплачивают.
+Присылай кастинги, съёмки, массовку, рекламу, а также промо и разовые подработки на \
+мероприятиях. Не присылай бесплатную работу, постоянную работу с графиком и курьеров.
+Оплата не меньше 5000 за полную смену (12 часов).
+Когда я занята:
+22.12 весь день - не присылай.
+23.12 с 10:00 до 15:00 - присылай, только если оплата выше 20000.
+Присылай только то, в чём уверен."""
 
 # {account}: the reader account. The owner adds it to closed chats, not the bot.
 ADD_HOWTO = """\
@@ -281,6 +298,9 @@ class Post:
     msg_ids: list[int] = field(default_factory=list)
     date: dt.datetime | None = None
     text: str = ""
+    # The formatting of the text (bold, links), as Telegram's entities: the
+    # first message's with text; later parts of an album go plain.
+    entities: list = field(default_factory=list)
     photos: list = field(default_factory=list)
     # Original of a forward: the same casting reposted from another channel.
     fwd_key: str | None = None
@@ -311,6 +331,10 @@ def _group(peer: int, entity, msgs) -> list[Post]:
                 albums[m.grouped_id] = post
         post.msg_ids.append(m.id)
         if m.raw_text:
+            if not post.text:
+                # The text is stripped: leading blanks shift the offsets.
+                shift = _u16(m.raw_text) - _u16(m.raw_text.lstrip())
+                post.entities = [_moved(e, -shift) for e in m.entities or [] if e.offset >= shift]
             post.text = f"{post.text}\n\n{m.raw_text}".strip()
         # Real photos only: Message.photo also returns link-preview images,
         # whose download may be a whole video.
@@ -320,6 +344,59 @@ def _group(peer: int, entity, msgs) -> list[Post]:
         if post.fwd_key is None and fwd and fwd.from_id and fwd.channel_post:
             post.fwd_key = f"f:{utils.get_peer_id(fwd.from_id)}:{fwd.channel_post}"
     return [p for p in posts if p.photos or len(p.text) >= MIN_TEXT]
+
+
+def _u16(s: str) -> int:
+    """Length as Telegram counts entity offsets: in UTF-16 code units."""
+    return len(s.encode("utf-16-le")) // 2
+
+
+def _moved(entity, by: int):
+    e = copy.copy(entity)
+    e.offset += by
+    return e
+
+
+def _cut_to(entity, end: int):
+    e = copy.copy(entity)
+    e.length = end - e.offset
+    return e
+
+
+def _copy_text(post: Post, mark: str | None, limit: int) -> tuple[str, list, bool]:
+    """The text of a casting's copy: the post's text with its formatting,
+    then a line with the mark (if any) and the chat's name linked to the
+    post. Also whether the post's text had to be cut to fit limit."""
+    title = getattr(post.entity, "title", "") or "Пост"
+    head = f"{mark} · " if mark else ""
+    footer = head + title
+    body = post.text
+    entities = [e for e in post.entities if not isinstance(e, COPY_DROP)]
+    cut = len(body) + len(footer) + 2 > limit
+    if cut:
+        body = body[:max(limit - len(footer) - 3, 0)].rstrip()
+    # Also uncut: the post's text was stripped, an entity may run past it.
+    end = _u16(body)
+    entities = [e if e.offset + e.length <= end else _cut_to(e, end) for e in entities if e.offset < end]
+    if cut:
+        body += "…"
+    text = f"{body}\n\n{footer}" if body else footer
+    if link := _link(post.entity, post.msg_ids[0]):
+        entities.append(types.MessageEntityTextUrl(_u16(text) - _u16(title), _u16(title), link))
+    return text, entities, cut
+
+
+def _plain_text(post: Post, mark: str | None) -> tuple[str, list]:
+    """The copy's text without the post's own formatting: for a copy
+    Telegram refused (a broken entity, say)."""
+    bare = copy.copy(post)
+    bare.entities = []
+    text, entities, _ = _copy_text(bare, mark, TEXT_MAX)
+    return text, entities
+
+
+# Telegram's 400s that mean the person can't be reached, not the copy's fault.
+UNREACHABLE = (errors.InputUserDeactivatedError, errors.PeerIdInvalidError, errors.UserIdInvalidError)
 
 
 def _keys(post: Post) -> list[str]:
@@ -601,6 +678,10 @@ class App:
         self.trouble_lock = asyncio.Lock()
         # Messages to the owner still on their way, by key (see notify).
         self.sending: dict[str, asyncio.Future] = {}
+        # A copy's photos that went out while its text didn't yet, by
+        # (uid, peer, msg_id): not sent again when the text is retried
+        # (see _send_copy). Dropped with the post (_done).
+        self.copy_media: dict[tuple[int, int, int], list[int]] = {}
         # The last check whether the bot reaches Telegram (see bot_reachable).
         self.probe: asyncio.Future | None = None
         self.probe_at = 0.0  # monotonic
@@ -764,9 +845,13 @@ class App:
         and the next call for that key waits for the same one.
         """
         to = self.owner if to is None else to
+        return await self._deliver(key, to, lambda: self.bot.send_message(to, text, **kwargs))
+
+    async def _deliver(self, key: str, to: int, send_it):
+        """notify, for any sending: send_it() makes the request(s)."""
         send = self.sending.get(key)
         if send is None:
-            send = asyncio.ensure_future(self.bot.send_message(to, text, **kwargs))
+            send = asyncio.ensure_future(send_it())
             # Its error is read below, or never if nobody asks again.
             send.add_done_callback(lambda t: t.cancelled() or t.exception())
             self.sending[key] = send
@@ -2338,7 +2423,7 @@ class App:
                 try:
                     if v.verdict == "yes" or (v.verdict == "maybe" and self.wants_maybe(uid)):
                         try:
-                            await self.send_hit(post, uid, v.verdict, v.reason)
+                            await self.send_hit(post, uid, v.verdict)
                         except Exception as e:
                             if uid == self.owner or not _lasting_send_error(e):
                                 raise  # his posts wait (e.g. until he unblocks the bot)
@@ -2377,7 +2462,7 @@ class App:
         async def one(uid: int, profile: str) -> None:
             async with self.llm_sem:
                 started = time.monotonic()
-                v = await self.llm.classify(profile, post.text, images)
+                v = await self.llm.classify(profile, post.text, images, post.date)
                 took = time.monotonic() - started
             self.progress()  # a model call may take minutes: not a hang
             self.store.add_verdict(v.verdict, self._stat_id(uid))
@@ -2421,7 +2506,7 @@ class App:
         try:
             async with self.shadow_sem:
                 started = time.monotonic()
-                v = await shadow.classify(profile, post.text, images)
+                v = await shadow.classify(profile, post.text, images, post.date)
                 took = time.monotonic() - started
         except asyncio.CancelledError:
             raise
@@ -2434,10 +2519,10 @@ class App:
                  post.msg_ids[0], uid, v.verdict, main, by, "" if v.verdict == main else ", DIFFERS",
                  _tokens(v), took, " text-only" if v.text_only else "", v.reason or v.odds)
 
-    async def _images(self, post: Post) -> list[bytes]:
+    async def _images(self, post: Post, limit: int = MAX_IMAGES) -> list[bytes]:
         """Photos only, at most ~1 MB each; videos and files are never downloaded."""
         images: list[bytes] = []
-        for m in post.photos[:MAX_IMAGES]:
+        for m in post.photos[:limit]:
             size = _photo_size(m.media.photo)
             if size is None:
                 continue
@@ -2450,19 +2535,57 @@ class App:
         for k in keys:
             self.store.mark_seen(k)
         self.verdicts.pop((post.peer, post.msg_ids[0], uid), None)
+        self.copy_media.pop((uid, post.peer, post.msg_ids[0]), None)
 
-    def _message(self, post: Post, mark: str, reason: str = "", quote: bool = True) -> str:
-        parts = [f"<b>{mark}</b> · {html.escape(getattr(post.entity, 'title', '') or '')}"]
-        if reason:
-            if len(reason) > MAX_REASON:
-                reason = reason[:MAX_REASON].rstrip() + "…"
-            parts.append(html.escape(reason))
-        if quote and post.text:
-            excerpt = post.text if len(post.text) <= EXCERPT else post.text[:EXCERPT].rstrip() + "…"
-            parts.append(f"<blockquote>{html.escape(excerpt)}</blockquote>")
-        if link := _link(post.entity, post.msg_ids[0]):
-            parts.append(f'<a href="{link}">Открыть пост</a>')
-        return "\n\n".join(parts)
+    def _copy_pending(self, key: str, uid: int, post: Post) -> bool:
+        """Whether a copy for this key is partly out or on its way: its
+        retry must finish it, not ask the model again."""
+        return (key in self.sending or f"{key}:media" in self.sending or f"{key}:plain" in self.sending
+                or (uid, post.peer, post.msg_ids[0]) in self.copy_media)
+
+    async def _send_copy(self, key: str, uid: int, post: Post, mark: str | None):
+        """A copy of the post to uid: its photos and text, the chat's name
+        linked to the post and the application button under the text. The
+        message with the button, and the ids of the photos sent apart (an
+        album, or a photo whose caption can't hold the text). Raises if
+        not delivered, like notify; photos that went out aren't sent again.
+        If Telegram refuses the copy itself (a 400), the text goes plain,
+        without the post's formatting and photos."""
+        ckey = (uid, post.peer, post.msg_ids[0])
+        try:
+            media = self.copy_media.get(ckey)
+            if media is None:
+                files = []
+                if not any(k in self.sending for k in (key, f"{key}:media")):  # else they're on their way
+                    for i, data in enumerate(await self._images(post, COPY_IMAGES)):
+                        f = io.BytesIO(data)
+                        f.name = f"photo{i}.jpg"
+                        files.append(f)
+                text, entities, cut = _copy_text(post, mark, CAPTION_MAX)
+                if key in self.sending or (len(files) == 1 and not cut):
+                    # parse_mode=None: with no entities Telethon would parse markdown.
+                    sent = await self._deliver(key, uid, lambda: self.bot.send_file(
+                        uid, files[0], caption=text, formatting_entities=entities, parse_mode=None,
+                        buttons=self._buttons(post)))
+                    return sent, []
+                media = []
+                if files or f"{key}:media" in self.sending:
+                    album = await self._deliver(f"{key}:media", uid, lambda: self.bot.send_file(
+                        uid, files if len(files) > 1 else files[0], parse_mode=None))
+                    media = [m.id for m in (album if isinstance(album, list) else [album]) if m is not None]
+                self.copy_media[ckey] = media
+            text, entities, _ = _copy_text(post, mark, TEXT_MAX)
+            sent = await self._deliver(key, uid, lambda: self.bot.send_message(
+                uid, text, formatting_entities=entities, link_preview=False, buttons=self._buttons(post)))
+        except errors.BadRequestError as e:
+            if isinstance(e, UNREACHABLE):
+                raise
+            log.warning("copy of %s/%s for %s refused (%r): sending it plain", post.peer, post.msg_ids[0], uid, e)
+            text, entities = _plain_text(post, mark)
+            sent = await self._deliver(f"{key}:plain", uid, lambda: self.bot.send_message(
+                uid, text, formatting_entities=entities, link_preview=False, buttons=self._buttons(post)))
+        media = self.copy_media.pop(ckey, None) or []
+        return sent, media
 
     def _buttons(self, post: Post):
         """"📝 Заявка" under a casting, if there is an application bot."""
@@ -2499,7 +2622,7 @@ class App:
         except Exception:
             log.exception("the application button")
 
-    async def send_hit(self, post: Post, uid: int, verdict: str, reason: str) -> None:
+    async def send_hit(self, post: Post, uid: int, verdict: str) -> None:
         """Raises if not delivered (also when he blocked the bot): the post waits.
 
         Not sent if it is a casting sent to them lately, unless its terms
@@ -2508,7 +2631,7 @@ class App:
         async with self.hit_locks.setdefault(uid, asyncio.Lock()):
             key = self._post_key("hit", post, uid)
             replaces = self.replacing.get(key)
-            if key not in self.sending and len(post.text) >= SAME_MIN_TEXT:
+            if not self._copy_pending(key, uid, post) and len(post.text) >= SAME_MIN_TEXT:
                 recent = self.store.recent_hits(uid, int(time.time()) - SAME_WINDOW, SAME_RECENT)
                 if recent:
                     try:
@@ -2534,16 +2657,15 @@ class App:
                         log.info("%s/%s for %s: better than message %s sent before, %s",
                                  post.peer, post.msg_ids[0], uid, old_id,
                                  "replacing it" if replaces else "too old to delete, sending both")
-            text = self._message(post, "✅ Подходит" if verdict == "yes" else "🤔 Возможно подходит", reason)
-            sent = await self.notify(key, text, to=uid, parse_mode="html", link_preview=False,
-                                     buttons=self._buttons(post))
+            sent, media = await self._send_copy(key, uid, post, None if verdict == "yes" else "🤔 Возможно подходит")
             if sent is not None and len(post.text) >= SAME_MIN_TEXT:
-                self.store.add_hit(uid, sent.id, post.text[:SAME_TEXT])
+                self.store.add_hit(uid, sent.id, post.text[:SAME_TEXT], media)
             if replaces is not None:
                 self.replacing.pop(key, None)
+                old = [replaces, *self.store.hit_media(uid, replaces)]
                 self.store.remove_hit(uid, replaces)
                 try:
-                    await asyncio.wait_for(self.bot.delete_messages(uid, [replaces]), NOTIFY_TIMEOUT)
+                    await asyncio.wait_for(self.bot.delete_messages(uid, old), NOTIFY_TIMEOUT)
                 except Exception as e:
                     log.warning("deleting the replaced message %s for %s: %r", replaces, uid, e)
 
@@ -2556,11 +2678,8 @@ class App:
             if any(self.store.seen(k) for k in keys):
                 continue
             try:
-                await self.notify(
-                    self._post_key("unchecked", post, uid),
-                    self._message(post, "⚠️ Не смог проверить, посмотри сам", quote=False),
-                    to=uid, parse_mode="html", link_preview=False, buttons=self._buttons(post),
-                )
+                await self._send_copy(self._post_key("unchecked", post, uid), uid, post,
+                                      "⚠️ Не смог проверить, посмотри сам")
             except (errors.FloodWaitError, errors.UnauthorizedError):
                 raise
             except Exception as e:

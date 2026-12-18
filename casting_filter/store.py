@@ -58,6 +58,9 @@ class Store:
         # Verdicts per person (0: the owner); older rows were all his.
         if "uid" not in {r[1] for r in self.db.execute("pragma table_info(verdict)")}:
             self.db.execute("alter table verdict add column uid integer not null default 0")
+        # The photos sent apart from a hit's message (space-separated ids).
+        if "media" not in {r[1] for r in self.db.execute("pragma table_info(hit)")}:
+            self.db.execute("alter table hit add column media text not null default ''")
         self.db.commit()
 
     def close(self) -> None:
@@ -213,9 +216,14 @@ class Store:
             (uid, since, limit),
         ).fetchall()
 
-    def add_hit(self, uid: int, msg_id: int, text: str) -> None:
-        self._write("insert or replace into hit (uid, msg_id, ts, text) values (?, ?, ?, ?)",
-                    (uid, msg_id, int(time.time()), text))
+    def add_hit(self, uid: int, msg_id: int, text: str, media: list[int] = ()) -> None:
+        """media: the ids of its photos sent as messages of their own."""
+        self._write("insert or replace into hit (uid, msg_id, ts, text, media) values (?, ?, ?, ?, ?)",
+                    (uid, msg_id, int(time.time()), text, " ".join(map(str, media))))
+
+    def hit_media(self, uid: int, msg_id: int) -> list[int]:
+        row = self.db.execute("select media from hit where uid = ? and msg_id = ?", (uid, msg_id)).fetchone()
+        return [int(x) for x in row[0].split()] if row else []
 
     def remove_hit(self, uid: int, msg_id: int) -> None:
         self._write("delete from hit where uid = ? and msg_id = ?", (uid, msg_id))

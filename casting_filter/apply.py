@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from telethon import TelegramClient, errors, events, functions, types, utils
 
 from .app import MAX_IMAGES, RECONNECT, QuietSession, _describe, _link, _photo_size, _username
-from .llm import BAD_REQUEST, Classifier, Draft, anthropic_model, decision_model
+from .llm import BAD_REQUEST, Classifier, Draft, _outage, anthropic_model, decision_model
 
 log = logging.getLogger("casting_filter")
 
@@ -50,8 +50,6 @@ POST_LINK = re.compile(
     r"/(?P<msg>\d+)(?:\?\S*)?",
     re.IGNORECASE,
 )
-# How the filter bot's messages about a casting start (see App.send_hit).
-FILTER_MARKS = ("✅ Подходит", "🤔 Возможно подходит", "⚠️ Не смог проверить")
 ALBUM_COLLECT = 2  # s; the parts of a forwarded album arrive one by one
 ALBUM_SPAN = 10  # messages around a post searched for the rest of its album
 READ_TIMEOUT = 60  # s; reading a post through the reader account
@@ -60,8 +58,6 @@ CHUNK = 3800  # chars per message: Telegram takes 4096
 
 MARKS = {"check": "⚠️", "unknown": "❓", "self": "❓"}
 
-CUT = ("⚠️ Сам пост не открылся, пишу по отрывку из моего сообщения: что в посте "
-       "после «…», могло пропасть. Надёжнее переслать сюда сам пост.")
 TEXT_ONLY = ("⚠️ Картинки модель не приняла, пишу только по тексту: что было только "
              "на картинках, могло пропасть.")
 NOT_OPENED = ("Не смог открыть пост по ссылке: я читаю только чаты из списка "
@@ -71,6 +67,19 @@ NOT_OPENED = ("Не смог открыть пост по ссылке: я чи�
 # numbers, links, @handles, e-mails (see guard).
 FACT = re.compile(r"\S+@\S+\.\w+|https?://\S+|@\w{4,}|(?<!\d)\d+(?:[.,]\d+)?(?!\d)")
 NUMBER = re.compile(r"(?<!\d)\d+(?:[.,]\d+)?(?!\d)")
+
+
+def _own_link(msgs) -> str | None:
+    """The link the filter's copy of a post ends with: the chat's name linked
+    to the post. Links inside the post's own text are not it."""
+    for m in reversed(msgs):
+        raw = m.raw_text or ""
+        end = len(raw.encode("utf-16-le")) // 2
+        for e in reversed(m.entities or []):
+            if (isinstance(e, types.MessageEntityTextUrl) and e.offset + e.length == end
+                    and POST_LINK.search(e.url)):
+                return e.url
+    return None
 
 
 @dataclass
@@ -202,12 +211,13 @@ class ApplyBot:
         # stays apart.
         model = cfg.apply_llm_model or cfg.llm_model
         effort = "high" if cfg.llm_reasoning_effort or anthropic_model(model) else ""
-        # The filter's fallback; if that is our own model, the filter's main
-        # one instead (unless a decision model: it writes no text). Asking the
-        # same model again only doubles the wait in an outage.
-        fallback = cfg.llm_fallback_model or None
-        if fallback == model:
-            fallback = cfg.llm_model if cfg.llm_model != model and not decision_model(cfg.llm_model) else None
+        # The filter's fallbacks without our own model (asking the same model
+        # again only doubles the wait in an outage); if none is left, the
+        # filter's main one (unless a decision model: it writes no text).
+        chain = [m for m in cfg.llm_fallback_model.split() if m != model]
+        if not chain and cfg.llm_model != model and not decision_model(cfg.llm_model):
+            chain = [cfg.llm_model]
+        fallback = " ".join(chain) or None
         self.llm = Classifier(cfg, model=model, api_key=cfg.apply_llm_api_key or None, effort=effort,
                               timeout=DRAFT_TIMEOUT, retries=1, fallback_model=fallback,
                               main_timeout=DRAFT_TIMEOUT)
@@ -371,8 +381,8 @@ class ApplyBot:
         warnings = [src.warning] if src.warning else []
         try:
             draft = await self.llm.draft(anketa, src.text, src.images or [])
-        except BAD_REQUEST:
-            if not src.images:
+        except BAD_REQUEST as e:
+            if not src.images or _outage(e) is not None:
                 raise
             # The gateway may not take these images: the text alone, said so.
             draft = await self.llm.draft(anketa, src.text, [])
@@ -398,25 +408,18 @@ class ApplyBot:
         """
         first = msgs[0]
         fwd = first.fwd_from
-        hidden = [e.url for m in msgs for e in m.entities or [] if isinstance(e, types.MessageEntityTextUrl)]
         text = (first.raw_text or "").strip()
+        own = _own_link(msgs)
         from_filter = ((fwd is not None and isinstance(fwd.from_id, types.PeerUser)
                         and self.app.bot_id is not None and fwd.from_id.user_id == self.app.bot_id)
-                       or (text.startswith(FILTER_MARKS) and any(POST_LINK.search(u) for u in hidden)))
+                       or (fwd is None and own is not None))
         if from_filter:
-            # Only its own link, hidden behind "Открыть пост": the excerpt may
-            # quote links to other posts.
-            own = None
-            for url in hidden:
-                if m := POST_LINK.search(url):
-                    own = own or url
-                    if got := await self.read_link(m):
-                        return got
-            if text.startswith("⚠️ Не смог проверить"):
-                # That message has no excerpt at all.
-                return Source(failed="Не смог открыть этот пост, а в моём сообщении его текста нет. "
-                                     "Перешли сюда сам пост.")
-            return Source(with_links(msgs), await self.photos(msgs, self.client), warning=CUT, link=own)
+            # The filter's copy: the post read whole through the reader
+            # account (with its photos); else the copy's own text, which is
+            # the post's (its photos came in a message of their own).
+            if own is not None and (m := POST_LINK.search(own)) and (got := await self.read_link(m)):
+                return got
+            return Source(with_links(msgs), await self.photos(msgs, self.client), link=own)
         if len(msgs) == 1 and (m := POST_LINK.fullmatch(text)):
             return await self.read_link(m) or Source(failed=NOT_OPENED)
         if fwd is not None and isinstance(fwd.from_id, types.PeerChannel) and fwd.channel_post:
