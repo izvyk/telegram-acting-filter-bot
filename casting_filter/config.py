@@ -54,7 +54,9 @@ class Config:
     # LLM: a Claude model ("claude-...") through Anthropic's API, any other
     # through this OpenAI-compatible endpoint.
     llm_base_url: str
-    # Decision models (a name with "decision" in it) go to its /decisions.
+    # Decision models (a name with "decision" in it) go to its DECISION_PATH:
+    # OpenRouter's /decisions, Haimaker's /systemone. With the gateway's own
+    # base URL they use the gateway's key (LLM_API_KEY), else DECISION_API_KEY.
     decision_base_url: str
     llm_model: str
     # Sent as `reasoning_effort` (Claude: the effort); empty = don't send it
@@ -81,6 +83,7 @@ class Config:
     # chats, set on the server (the owner can make invited users admins
     # too, with /admin). They get no castings unless invited.
     admin_ids: frozenset[int] = frozenset()
+    decision_path: str = "/decisions"
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -104,16 +107,20 @@ class Config:
         decision = [m for m in every if _decision(m)]
         other = [m for m in (*main, *(s[0] for s in shadow if not s[2]))
                  if not m.startswith("claude-") and not _decision(m)]
+        llm_base_url = os.environ.get("LLM_BASE_URL", "https://api.haimaker.ai/v1").strip()
+        decision_base_url = os.environ.get("DECISION_BASE_URL", "https://openrouter.ai/api/v1").strip()
+        on_gateway = decision_base_url.rstrip("/") == llm_base_url.rstrip("/")
         return cls(
             api_id=int(_req("TG_API_ID")),
             api_hash=_req("TG_API_HASH"),
             bot_token=_req("BOT_TOKEN"),
             llm_api_key=_req("LLM_API_KEY") if other else os.environ.get("LLM_API_KEY", "").strip(),
             anthropic_api_key=_req("ANTHROPIC_API_KEY") if claude else "",
-            decision_api_key=_req("DECISION_API_KEY") if decision else "",
+            decision_api_key=(("" if not decision else _req("LLM_API_KEY") if on_gateway
+                               else _req("DECISION_API_KEY"))),
             owner_id=int(_req("OWNER_ID")),
-            llm_base_url=os.environ.get("LLM_BASE_URL", "https://api.haimaker.ai/v1"),
-            decision_base_url=os.environ.get("DECISION_BASE_URL", "https://openrouter.ai/api/v1"),
+            llm_base_url=llm_base_url,
+            decision_base_url=decision_base_url,
             llm_model=model,
             llm_reasoning_effort=os.environ.get("LLM_REASONING_EFFORT", "max").strip(),
             llm_shadow=shadow,
@@ -123,4 +130,5 @@ class Config:
             apply_llm_model=apply_model,
             state_dir=Path(state),
             admin_ids=frozenset(int(x) for x in os.environ.get("ADMIN_IDS", "").replace(",", " ").split()),
+            decision_path="/" + os.environ.get("DECISION_PATH", "/decisions").strip().strip("/"),
         )

@@ -493,7 +493,7 @@ class Classifier:
         if self.decision:
             async def mine():
                 body = repeats.body(recent, text, date, self.model)
-                reply = await self.client.post("/decisions", body=body, cast_to=object)
+                reply = await self.client.post(self.cfg.decision_path, body=body, cast_to=object)
                 answers = reply.get("answers") if isinstance(reply, dict) else None
                 if isinstance(answers, dict) and _refused(answers.get("same")) or (
                         isinstance(answers, dict)
@@ -670,7 +670,7 @@ class Classifier:
         if self.decision:
             b64s = [base64.b64encode(img).decode() for img in images]
             body = decision.body(self.model, profile, text, b64s, date)
-            return _decision(await self.client.post("/decisions", body=body, cast_to=object))
+            return _decision(await self.client.post(self.cfg.decision_path, body=body, cast_to=object))
         system = SYSTEM_PROMPT.format(profile=profile, calendar=decision.calendar(date))
         reply, usage = await self._call(system, text, images)
         v = _parse(reply)
