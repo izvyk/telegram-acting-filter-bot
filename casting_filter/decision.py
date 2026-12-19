@@ -131,7 +131,10 @@ QUESTIONS = {
 # "yes" if it more likely fits with nothing left open; else "maybe".
 BLEND = 0.5  # the overall question's share
 NO_BELOW = 0.5
-YES_FROM = 0.5
+# 0.6 since 19.12.2026: with maybe off for both people, "yes" at 0.5 let
+# through posts the model was split on; on three labeled sets 0.6 trades
+# three extras for two misses, higher loses good posts with no pay stated.
+YES_FROM = 0.6
 
 
 def body(model: str, profile: str, text: str, images_b64: list[str], date: dt.datetime | None) -> dict:
