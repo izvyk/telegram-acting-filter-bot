@@ -81,6 +81,10 @@ TEXT_MAX = 4000  # a message may have 4096
 # Formatting a bot can't send: custom emoji (their plain emoji stay) and
 # mentions by user id.
 COPY_DROP = (types.MessageEntityCustomEmoji, types.MessageEntityMentionName, types.InputMessageEntityMentionName)
+# The button under a sent casting to say the filter got it wrong, and how it
+# looks once tapped (a second tap takes the mark back).
+MISS = "👎 Мимо"
+MISSED = "✅ Отмечено: мимо · отменить"
 # A casting sent within this long, among the last SAME_RECENT sent to a
 # person, isn't sent again: the model is asked if a new hit is one of them.
 # Copies come in a batch, close together, but other castings can come in
@@ -201,8 +205,8 @@ PROFILE_HOWTO = """\
 • кто ты: пол, возраст, игровой возраст, рост, внешность, особенности (брекеты, тату);
 • в каком городе ищешь работу и готов ли ездить в другие;
 • что присылать, а что не надо, и сколько должны платить;
-• когда занят: каждую дату на своей строке, числом (20.12), а не «завтра», со временем \
-и условием, если оно есть;
+• в какие дни не присылать: каждую дату на своей строке, числом (20.12), а не «завтра»; \
+время, если не весь день, и «не присылай» или условие, при котором присылать;
 • насколько строго отбирать: присылать сомнительное или только то, что точно подходит.
 Например:
 
@@ -212,7 +216,6 @@ PROFILE_HOWTO = """\
 Присылай кастинги, съёмки, массовку, рекламу, а также промо и разовые подработки на \
 мероприятиях. Не присылай бесплатную работу, постоянную работу с графиком и курьеров.
 Оплата не меньше 5000 за полную смену (12 часов).
-Когда я занята:
 22.12 весь день - не присылай.
 23.12 с 10:00 до 15:00 - присылай, только если оплата выше 20000.
 Присылай только то, в чём уверен."""
@@ -1072,6 +1075,7 @@ class App:
         # Always, so a button from before the application bot was turned off
         # gets an answer rather than spinning.
         self.bot.add_event_handler(self.on_apply_button, events.CallbackQuery(pattern=rb"apply:"))
+        self.bot.add_event_handler(self.on_miss_button, events.CallbackQuery(pattern=rb"miss:"))
         self.user.add_event_handler(self.on_chat_message, events.NewMessage(func=lambda e: not e.is_private))
 
         # systemctl stop: disconnect cleanly, so the sessions get saved.
@@ -2543,7 +2547,7 @@ class App:
         return (key in self.sending or f"{key}:media" in self.sending or f"{key}:plain" in self.sending
                 or (uid, post.peer, post.msg_ids[0]) in self.copy_media)
 
-    async def _send_copy(self, key: str, uid: int, post: Post, mark: str | None):
+    async def _send_copy(self, key: str, uid: int, post: Post, mark: str | None, miss: bool = True):
         """A copy of the post to uid: its photos and text, the chat's name
         linked to the post and the application button under the text. The
         message with the button, and the ids of the photos sent apart (an
@@ -2566,7 +2570,7 @@ class App:
                     # parse_mode=None: with no entities Telethon would parse markdown.
                     sent = await self._deliver(key, uid, lambda: self.bot.send_file(
                         uid, files[0], caption=text, formatting_entities=entities, parse_mode=None,
-                        buttons=self._buttons(post)))
+                        buttons=self._buttons(post, miss)))
                     return sent, []
                 media = []
                 if files or f"{key}:media" in self.sending:
@@ -2576,22 +2580,68 @@ class App:
                 self.copy_media[ckey] = media
             text, entities, _ = _copy_text(post, mark, TEXT_MAX)
             sent = await self._deliver(key, uid, lambda: self.bot.send_message(
-                uid, text, formatting_entities=entities, link_preview=False, buttons=self._buttons(post)))
+                uid, text, formatting_entities=entities, link_preview=False, buttons=self._buttons(post, miss)))
         except errors.BadRequestError as e:
             if isinstance(e, UNREACHABLE):
                 raise
             log.warning("copy of %s/%s for %s refused (%r): sending it plain", post.peer, post.msg_ids[0], uid, e)
             text, entities = _plain_text(post, mark)
             sent = await self._deliver(f"{key}:plain", uid, lambda: self.bot.send_message(
-                uid, text, formatting_entities=entities, link_preview=False, buttons=self._buttons(post)))
+                uid, text, formatting_entities=entities, link_preview=False, buttons=self._buttons(post, miss)))
         media = self.copy_media.pop(ckey, None) or []
         return sent, media
 
-    def _buttons(self, post: Post):
-        """"📝 Заявка" under a casting, if there is an application bot."""
-        if self.apply is None:
-            return None
-        return [Button.inline("📝 Заявка", f"apply:{post.peer}:{post.msg_ids[0]}".encode())]
+    def _buttons(self, post: Post, miss: bool = True):
+        return self._rows(post.peer, post.msg_ids[0], miss)
+
+    def _rows(self, peer: int, msg_id: int, miss: bool, marked: bool = False):
+        """"📝 Заявка" under a casting, if there is an application bot, and
+        below it, a row apart, "👎 Мимо" (if miss: the filter sent it)."""
+        rows = []
+        if self.apply is not None:
+            rows.append([Button.inline("📝 Заявка", f"apply:{peer}:{msg_id}".encode())])
+        if miss:
+            rows.append([Button.inline(MISSED if marked else MISS, f"miss:{peer}:{msg_id}".encode())])
+        return rows or None
+
+    async def on_miss_button(self, ev) -> None:
+        """"👎 Мимо" tapped: the post goes to the miss table, a second tap
+        takes it back. Only a note for whoever tunes the filter: nothing
+        the bot does depends on it, so a slip of the finger costs nothing."""
+        uid = ev.sender_id
+        try:
+            if uid != self.owner and not self.store.is_member(uid):
+                await ev.answer()
+                return
+            try:
+                _, peer, msg_id = ev.data.decode().split(":")
+                peer, msg_id = int(peer), int(msg_id)
+            except ValueError:
+                await ev.answer()
+                return
+            text = ""
+            try:
+                m = await ev.get_message()
+                text = (m.message or "") if m is not None else ""
+            except Exception as e:
+                log.warning("the message under a miss button for %s: %r", uid, e)
+            # No await between the check and the write: two quick taps toggle twice.
+            marked = not self.store.is_miss(uid, peer, msg_id)
+            if marked:
+                self.store.add_miss(uid, peer, msg_id, text, self.profile_of(uid) or "")
+            else:
+                self.store.remove_miss(uid, peer, msg_id)
+            log.info("%s/%s for %s: %s", peer, msg_id, uid, "marked as a miss" if marked else "miss mark taken back")
+            await ev.answer("Записал, спасибо. Нажми ещё раз, чтобы отменить." if marked else "Отметку снял.")
+            try:
+                # The keyboard only: the text and its formatting stay.
+                await self.bot(functions.messages.EditMessageRequest(
+                    peer=await ev.get_input_chat(), id=ev.message_id,
+                    reply_markup=self.bot.build_reply_markup(self._rows(peer, msg_id, True, marked))))
+            except errors.MessageNotModifiedError:
+                pass
+        except Exception:
+            log.exception("the miss button")
 
     async def on_apply_button(self, ev) -> None:
         """"📝 Заявка" tapped: the reply comes in the application bot's chat."""
@@ -2680,7 +2730,7 @@ class App:
                 continue
             try:
                 await self._send_copy(self._post_key("unchecked", post, uid), uid, post,
-                                      "⚠️ Не смог проверить, посмотри сам")
+                                      "⚠️ Не смог проверить, посмотри сам", miss=False)
             except (errors.FloodWaitError, errors.UnauthorizedError):
                 raise
             except Exception as e:

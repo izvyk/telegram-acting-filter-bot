@@ -36,6 +36,18 @@ create table if not exists hit (
     text text not null,
     primary key (uid, msg_id)
 );
+-- Posts a person marked "👎 Мимо": the filter's mistakes, to look at by
+-- hand. Nothing reads them back; text: the message as sent (with the
+-- "🤔" mark for a maybe), profile: theirs when they tapped.
+create table if not exists miss (
+    uid integer not null,
+    peer integer not null,
+    msg_id integer not null,
+    ts integer not null,
+    text text not null,
+    profile text not null,
+    primary key (uid, peer, msg_id)
+);
 create table if not exists invite (
     k text primary key,
     title text not null,
@@ -228,6 +240,19 @@ class Store:
     def remove_hit(self, uid: int, msg_id: int) -> None:
         self._write("delete from hit where uid = ? and msg_id = ?", (uid, msg_id))
 
+    # Posts marked as misses
+
+    def is_miss(self, uid: int, peer: int, msg_id: int) -> bool:
+        return self.db.execute("select 1 from miss where uid = ? and peer = ? and msg_id = ?",
+                               (uid, peer, msg_id)).fetchone() is not None
+
+    def add_miss(self, uid: int, peer: int, msg_id: int, text: str, profile: str) -> None:
+        self._write("insert or replace into miss (uid, peer, msg_id, ts, text, profile) values (?, ?, ?, ?, ?, ?)",
+                    (uid, peer, msg_id, int(time.time()), text, profile))
+
+    def remove_miss(self, uid: int, peer: int, msg_id: int) -> None:
+        self._write("delete from miss where uid = ? and peer = ? and msg_id = ?", (uid, peer, msg_id))
+
     # Verdict counts for /status
 
     def add_verdict(self, verdict: str, uid: int = 0) -> None:
@@ -245,4 +270,5 @@ class Store:
         self.db.execute("delete from seen where ts < ?", (old,))
         self.db.execute("delete from verdict where ts < ?", (old,))
         self.db.execute("delete from hit where ts < ?", (old,))
+        self.db.execute("delete from miss where ts < ?", (old,))
         self.db.commit()
