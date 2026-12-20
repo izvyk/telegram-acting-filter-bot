@@ -1075,7 +1075,7 @@ class App:
         # Always, so a button from before the application bot was turned off
         # gets an answer rather than spinning.
         self.bot.add_event_handler(self.on_apply_button, events.CallbackQuery(pattern=rb"apply:"))
-        self.bot.add_event_handler(self.on_miss_button, events.CallbackQuery(pattern=rb"miss:"))
+        self.bot.add_event_handler(self.on_miss_button, events.CallbackQuery(pattern=rb"(un)?miss:"))
         self.user.add_event_handler(self.on_chat_message, events.NewMessage(func=lambda e: not e.is_private))
 
         # systemctl stop: disconnect cleanly, so the sessions get saved.
@@ -2596,47 +2596,53 @@ class App:
 
     def _rows(self, peer: int, msg_id: int, miss: bool, marked: bool = False):
         """"📝 Заявка" under a casting, if there is an application bot, and
-        below it, a row apart, "👎 Мимо" (if miss: the filter sent it)."""
+        below it, a row apart, "👎 Мимо" (if miss: the filter sent it). The
+        button says what a tap does, "miss:" or "unmiss:": a tap repeats
+        nothing, whatever the table holds by then."""
         rows = []
         if self.apply is not None:
             rows.append([Button.inline("📝 Заявка", f"apply:{peer}:{msg_id}".encode())])
         if miss:
-            rows.append([Button.inline(MISSED if marked else MISS, f"miss:{peer}:{msg_id}".encode())])
+            rows.append([Button.inline(MISSED, f"unmiss:{peer}:{msg_id}".encode()) if marked
+                         else Button.inline(MISS, f"miss:{peer}:{msg_id}".encode())])
         return rows or None
 
     async def on_miss_button(self, ev) -> None:
-        """"👎 Мимо" tapped: the post goes to the miss table, a second tap
-        takes it back. Only a note for whoever tunes the filter: nothing
-        the bot does depends on it, so a slip of the finger costs nothing."""
+        """"👎 Мимо" tapped: the post goes to the miss table; the marked
+        button takes it back. Only a note for whoever tunes the filter:
+        nothing the bot does depends on it, so a slip of the finger costs
+        nothing."""
         uid = ev.sender_id
         try:
             if uid != self.owner and not self.store.is_member(uid):
                 await ev.answer()
                 return
             try:
-                _, peer, msg_id = ev.data.decode().split(":")
+                action, peer, msg_id = ev.data.decode().split(":")
                 peer, msg_id = int(peer), int(msg_id)
             except ValueError:
                 await ev.answer()
                 return
-            text = ""
-            try:
-                m = await ev.get_message()
-                text = (m.message or "") if m is not None else ""
-            except Exception as e:
-                log.warning("the message under a miss button for %s: %r", uid, e)
-            # No await between the check and the write: two quick taps toggle twice.
-            marked = not self.store.is_miss(uid, peer, msg_id)
+            marked = action == "miss"
             if marked:
+                text = ""
+                try:
+                    m = await ev.get_message()
+                    text = (m.message or "") if m is not None else ""
+                except Exception as e:
+                    log.warning("the message under a miss button for %s: %r", uid, e)
                 self.store.add_miss(uid, peer, msg_id, text, self.profile_of(uid) or "")
             else:
                 self.store.remove_miss(uid, peer, msg_id)
             log.info("%s/%s for %s: %s", peer, msg_id, uid, "marked as a miss" if marked else "miss mark taken back")
-            await ev.answer("Записал, спасибо. Нажми ещё раз, чтобы отменить." if marked else "Отметку снял.")
+            try:  # the query may have expired meanwhile: the keyboard still changes
+                await ev.answer("Записал, спасибо. Нажми ещё раз, чтобы отменить." if marked else "Отметку снял.")
+            except Exception as e:
+                log.warning("answering a miss button for %s: %r", uid, e)
             try:
                 # The keyboard only: the text and its formatting stay.
                 await self.bot(functions.messages.EditMessageRequest(
-                    peer=await ev.get_input_chat(), id=ev.message_id,
+                    peer=uid, id=ev.message_id,
                     reply_markup=self.bot.build_reply_markup(self._rows(peer, msg_id, True, marked))))
             except errors.MessageNotModifiedError:
                 pass

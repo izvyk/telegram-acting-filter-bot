@@ -37,8 +37,9 @@ create table if not exists hit (
     primary key (uid, msg_id)
 );
 -- Posts a person marked "👎 Мимо": the filter's mistakes, to look at by
--- hand. Nothing reads them back; text: the message as sent (with the
--- "🤔" mark for a maybe), profile: theirs when they tapped.
+-- hand (never pruned: a few rows a day). Nothing reads them back; text:
+-- the message as sent (with the "🤔" mark for a maybe), profile: theirs
+-- when they tapped.
 create table if not exists miss (
     uid integer not null,
     peer integer not null,
@@ -270,5 +271,4 @@ class Store:
         self.db.execute("delete from seen where ts < ?", (old,))
         self.db.execute("delete from verdict where ts < ?", (old,))
         self.db.execute("delete from hit where ts < ?", (old,))
-        self.db.execute("delete from miss where ts < ?", (old,))
         self.db.commit()
