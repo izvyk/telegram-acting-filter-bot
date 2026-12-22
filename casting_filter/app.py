@@ -1346,10 +1346,13 @@ class App:
 
     async def cmd_profile(self, ev, arg: str, uid: int) -> None:
         if not arg:
-            current = self.profile_of(uid) or "(пока пусто)"
-            # parse_mode=None: the text as written, ** and _ included.
-            await ev.respond(f"Твой профиль:\n\n{current}\n\nЧтобы изменить: " + PROFILE_HOWTO,
-                             parse_mode=None)
+            # Three messages: the profile alone in its own, so that copying it
+            # whole to edit doesn't bring the howto and its example along.
+            current = self.profile_of(uid)
+            for text in ("Твой профиль:", f"/profile {current}" if current else "(пока пусто)",
+                         "Чтобы изменить: " + PROFILE_HOWTO):
+                # parse_mode=None: the text as written, ** and _ included.
+                await ev.respond(text, parse_mode=None)
             return
         self.store.set("profile" if uid == self.owner else f"profile:{uid}", arg)
         self.wake.set()
