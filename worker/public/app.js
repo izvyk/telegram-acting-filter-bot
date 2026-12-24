@@ -58,22 +58,33 @@ const TAG="queue:"+(tg?.initDataUnsafe?.user?.id??"");
 // What isn't saved yet, as one change; sent: the part on its way. Kept on the
 // phone too, for when it closes meanwhile.
 let queue={},sent=null,timer=0,tries=0,clearSt=0;
-const merge=(a,b)=>{const o={...a};for(const k in b)o[k]=NESTED.includes(k)?{...o[k],...b[k]}:b[k];return o};
+const merge=(a,b)=>{const o={...a};for(const k in b){o[k]=NESTED.includes(k)?{...o[k],...b[k]}:b[k];
+  if(k=="files")for(const i in b[k])o[k][i]=[...new Set([...(a[k]?.[i]||[]),...b[k][i]])]}return o};
+// had: what the bot holds, by answer. seen: per answer in the queue, all the bot
+// may hold if nobody else changed it: what it had, and what was sent since. A
+// queue left on the phone doesn't go over anything else (load).
+let had={},seen={};
+const each=(c,f)=>{for(const k in c)if(NESTED.includes(k))for(const i in c[k])f(k+"."+i,c[k][i],k,i);else f(k,c[k],k)};
+const norm1=v=>v==null||v===""||v===false||(Array.isArray(v)&&!v.length)?"":JSON.stringify(Array.isArray(v)?[...v].sort():v);
+const held=s=>{const o={};each({...s.answers,started:s.started,maybe:s.maybe,form:s.form||{}},(p,v)=>o[p]=norm1(v));return o};
+const settle=()=>{const o={};each(queue,(p,v,k)=>{if(k!="files")o[p]=[had[p]??""]});seen=o};
 const waiting=()=>sent||Object.keys(queue).length>0;
-function keep(){const q=merge(sent||{},queue);try{Object.keys(q).length?localStorage.setItem(TAG,JSON.stringify(q)):localStorage.removeItem(TAG)}catch{}
+function keep(){const q=merge(sent||{},queue);try{Object.keys(q).length?localStorage.setItem(TAG,JSON.stringify({q,seen})):localStorage.removeItem(TAG)}catch{}
   try{waiting()?tg.enableClosingConfirmation():tg.disableClosingConfirmation()}catch{}}
 function status(s,gone){const e=$("stat");clearTimeout(clearSt);if(e.textContent!=s)e.textContent=s;if(gone)clearSt=setTimeout(()=>e.textContent="",2000)}
-/* put("height",170), put("off",true,"promo"), null clears */
-function put(k,v,id){queue=merge(queue,{[k]:id===undefined?v:{[id]:v}});keep();clearTimeout(timer);tries=0;timer=setTimeout(flush,id===undefined&&typeof v!="boolean"?800:150)}
+/* put("height",170), put("off",true,"promo"), null clears; put("files",[ids to drop],"front") */
+function put(k,v,id){if(k!="files")seen[id===undefined?k:k+"."+id]??=[had[id===undefined?k:k+"."+id]??""];queue=merge(queue,{[k]:id===undefined?v:{[id]:v}});keep();clearTimeout(timer);tries=0;timer=setTimeout(flush,id===undefined&&typeof v!="boolean"?800:150)}
 async function api(change){const c=new AbortController(),t=setTimeout(()=>c.abort(),20000);
   try{return await fetch("/api/profile",{method:change?"PATCH":"GET",headers:{Authorization:"tma "+tg.initData,...(change&&{"Content-Type":"application/json"})},body:change&&JSON.stringify(change),signal:c.signal,keepalive:!!change})}
   finally{clearTimeout(t)}}
 async function flush(){clearTimeout(timer);if(sent||!waiting())return;
-  sent=queue;queue={};status("Сохраняю...");let r=null,s=null;
+  sent=queue;queue={};each(sent,(p,v)=>seen[p]?.push(norm1(v)));keep();status("Сохраняю...");let r=null,s=null;
   try{r=await api(sent);if(r.ok)s=await r.json()}catch{}
-  if(s){sent=null;tries=0;T=s.text;FT=s.form_text;keep();if($("txt"))$("txt").textContent=T||EMPTY;if($("ftxt"))$("ftxt").textContent=FT||FEMPTY;
+  if(s){sent=null;tries=0;T=s.text;FT=s.form_text;had=held(s);settle();keep();if(!queue.files)setFiles(s.files);if($("txt"))$("txt").textContent=T||EMPTY;if($("ftxt"))$("ftxt").textContent=FT||FEMPTY;
     if(s.bad.length)status("Не сохранено: проверь ответы");else status("Сохранено",true);
     if(waiting())flush();return}
+  // The bot can't take it as it is: sent again, it would hold up all the rest.
+  if(r&&[400,413].includes(r.status)){sent=null;settle();keep();if(waiting())return flush();return status("Не сохранено: проверь ответы")}
   queue=merge(sent,queue);sent=null;keep();
   if(r&&[401,403].includes(r.status))return closed(r.status);
   status("Нет связи, сохраню позже");timer=setTimeout(flush,[2,5,15,30][Math.min(tries++,3)]*1000)}
@@ -86,15 +97,19 @@ async function load(){app.innerHTML=`<p class="mute">Загружаю профи
   if(!tg?.initData)return closed(401);
   let r=null,s=null;try{r=await api();if(r.ok)s=await r.json()}catch{}
   if(!s)return closed(r?.status);
-  try{queue=JSON.parse(localStorage.getItem(TAG))||{}}catch{queue={}}
+  had=held(s);queue={};seen={};let old=null,lost=false;try{old=JSON.parse(localStorage.getItem(TAG))}catch{}
+  each(old?.q,(p,v,k,i)=>{if(k!="files"&&!old.seen?.[p]?.includes(had[p]??"")){if(norm1(v)!=(had[p]??""))lost=true;return}
+    queue=merge(queue,{[k]:i===undefined?v:{[i]:v}});if(k!="files")seen[p]=old.seen[p]});keep();
   const a=s.answers;P={...a,started:s.started,old:s.old,maybe:s.maybe,off:new Set(Object.keys(a.off||{})),cond:a.cond||{},days:a.days||{},form:s.form,files:s.files||{}};T=s.text;FT=s.form_text;BOT=s.bot;
   // On top of the bot's answers, those that didn't get to it last time.
-  for(const k in queue){const q=queue[k];if(k=="form"&&!P.form)continue;if(k=="off")for(const i in q)q[i]?P.off.add(i):P.off.delete(i);
+  for(const k in queue){const q=queue[k];if(k=="form"&&!P.form)continue;if(k=="files"){for(const i in q)dropFiles(i,q[i]);continue}if(k=="off")for(const i in q)q[i]?P.off.add(i):P.off.delete(i);
     else if(NESTED.includes(k))for(const i in q)q[i]?P[k][i]=q[i]:delete P[k][i];
     else if(q===null)delete P[k];else P[k]=q}
   const want=new URLSearchParams(location.search).get("s");
-  if(!P.started&&!P.old&&!P.sex&&want!="dates"){tour=true;show("me")}else show(want||"home");
-  flush()}
+  if(!P.started&&!P.old&&!P.sex&&!["dates","form"].includes(want)){tour=true;show("me")}else show(want||"home");
+  if(waiting())flush();else if(lost)status("Старые правки не сохранил: ответы уже меняли")}
+function dropFiles(k,ids){const L=(P.files[k]||[]).filter(x=>!ids.includes(x));L.length?P.files[k]=L:delete P.files[k]}
+function setFiles(f){f=f||{};if(!P||JSON.stringify(f)==JSON.stringify(P.files))return;P.files=f;if(cur=="ffile")show(cur)}
 
 /* ---------- small pieces of a screen ---------- */
 const $=id=>document.getElementById(id);
@@ -121,10 +136,10 @@ const F={
  langs:{p:s=>({v:s}),h:()=>"Например: английский свободно, испанский"},
 };
 /* the form's fields: t label, h hint, p parse; area: long text */
-const like=(re,e)=>s=>re.test(s)?{v:s}:{e},MAIL=like(/^[^\s@]+@[^\s@]+\.\w+$/,"Не похоже на адрес почты"),URLP=like(/^https?:\/\/\S+$/,"Вставь ссылку целиком, она начинается с https://");
+const like=(re,e)=>s=>re.test(s)?{v:s}:{e},MAIL=like(/^[^\s@]+@[^\s@]+\.[\p{L}\d_]+$/u,"Не похоже на адрес почты"),URLP=like(/^https?:\/\/\S+$/,"Вставь ссылку целиком, она начинается с https://");
 const G={
  name:{t:"Фамилия, имя, отчество",max:100},
- birth:{t:"Дата рождения",type:"date",h:"Возраст в заявках бот посчитает сам.",p:s=>s>="1920-01-01"&&s<=today?{v:s}:{e:"Проверь год"}},
+ birth:{t:"Дата рождения",type:"date",h:"Возраст в заявках бот посчитает сам.",p:s=>/^\d{4}-/.test(s)&&s>="1920-01-01"&&s<=today?{v:s}:{e:"Проверь год"}},
  citizen:{t:"Гражданство",max:60},
  weight:{t:"Вес, кг",num:1,max:3,h:" ",p:s=>/^\d+$/.test(s)&&s>=20&&s<=250?{v:+s}:{e:"От 20 до 250"}},
  shoe:{t:"Размер обуви",max:4,h:" ",p:s=>{s=s.replace(".",",");return /^(2[5-9]|3\d|4\d|50)(,5)?$/.test(s)?{v:s}:{e:"Например, 42 или 42,5"}}},
@@ -175,6 +190,7 @@ function field(el,done){const k=el.dataset.f;if(G[k])return gfield(el,done);if(/
   if(k=="own"){$("cnt").textContent=`${el.value.length} из 1000`;const v=el.value.trim();if(v!=(P.own||"")){P.own=v;put("own",v||null)}return}
   if(!F[k])return;
   const s=el.value.trim(),bad=$("h-"+k).classList.contains("bad");
+  if(!s&&k=="age"&&P.started)return hint(k,done?`Без возраста нельзя. Пока действует прежний: ${P.age}`:"");
   if(!s){if(P[k]!==undefined){delete P[k];put(k,null)}hint(k)}
   else{const r=F[k].p(s);if(r.e)hint(k,done||bad?r.e:"");else{if(P[k]!==r.v){P[k]=r.v;put(k,r.v)}hint(k)}}
   if(k=="shift"&&$("h-hour"))hint("hour")}
@@ -238,7 +254,7 @@ const TITLE={dates:"Когда не могу",work:"Что присылать",p
 const FTITLE={fme:"О себе",fexp:"Образование, опыт, навыки",fcon:"Контакты",fweb:"Соцсети и платформы",fcard:"Визитки по ссылкам",ffile:"Фото и видео",fother:"Другое"};
 const FKEYS={fme:["name","birth","citizen","tax","weight","shoe"],fexp:["edu","theatre","film","skills"],fcon:["phone","agent","mail","mail2","tg"],fweb:["inst","vk","kinolift","sites"],fcard:["video","video2","photo","photo2"],fother:["other"]};
 const SHORT={name:"ФИО",tax:"самозанятость",weight:"вес",phone:"телефон",agent:"агент",sites:"другие платформы",video2:"видеовизитка 2",photo2:"фотовизитка 2"};
-const FBRIEF=s=>{if(s=="ffile"){const L=FILES.filter(f=>P.files[f[0]]);return L.length?L.map(f=>`${f[1].toLowerCase()}: ${P.files[f[0]]}`).join(", "):"Пока нет"}
+const FBRIEF=s=>{if(s=="ffile"){const L=FILES.filter(f=>P.files[f[0]]);return L.length?L.map(f=>`${f[1].toLowerCase()}: ${P.files[f[0]].length}`).join(", "):"Пока нет"}
   if(s=="fother")return P.form.other||"Пусто";const K=FKEYS[s],no=K.filter(k=>!P.form[k]);
   return !no.length?"Заполнено":no.length==K.length?"Не заполнено":"Осталось: "+no.map(k=>SHORT[k]||(/^(Tele|ВК|Инст|Кино)/.test(G[k].t)?G[k].t:G[k].t.toLowerCase())).join(", ")};
 const link=(k,t,small)=>`<div class="row"><button class="name" id="b-${k}" data-go="${k}"><b>${t}</b><small>${esc(cap(small))}</small></button><span class="chev" aria-hidden="true">›</span></div>`;
@@ -285,7 +301,7 @@ const V={
  fcon:()=>head(FTITLE.fcon)+gf("phone")+gf("agent")+gone("first","Какой телефон писать в заявке",FIRST,"mine")+`<p class="mute" style="margin-top:-12px">Второй бот впишет, только если кастинг просит именно его.</p>`+gf("mail")+gf("mail2")+gf("tg"),
  fweb:()=>head(FTITLE.fweb)+["inst","vk","kinolift","sites"].map(gf).join(""),
  fcard:()=>head(FTITLE.fcard,"Проверь, что по ссылке может открыть любой. Бот пишет первую ссылку. Вторую, например на другом диске, - если просят именно его.")+FKEYS.fcard.map(gf).join(""),
- ffile:()=>head(FTITLE.ffile,"Бот пришлёт их вместе с заявкой, если кастинг их просит.")+`<div class="list">${FILES.map(([k,t])=>`<div class="row"><span class="name"><b>${t}</b><small>${P.files[k]?"Сохранено: "+P.files[k]:"Нет"}</small></span><button class="txt" id="del-${k}" data-del="${k}" ${P.files[k]?"":'style="visibility:hidden"'}>Убрать</button><button class="txt pad" id="add-${k}" data-add="${k}" ${BOT?"":"disabled"}>Добавить</button></div>`).join("")}</div>
+ ffile:()=>head(FTITLE.ffile,"Бот пришлёт их вместе с заявкой, если кастинг их просит.")+`<div class="list">${FILES.map(([k,t])=>`<div class="row"><span class="name"><b>${t}</b><small>${P.files[k]?"Сохранено: "+P.files[k].length:"Нет"}</small></span><button class="txt" id="del-${k}" data-del="${k}" ${P.files[k]?"":'style="visibility:hidden"'}>Убрать</button><button class="txt pad" id="add-${k}" data-add="${k}" ${BOT?"":"disabled"}>Добавить</button></div>`).join("")}</div>
   <p class="mute">${BOT?"«Добавить» откроет чат с ботом заявок. Нажми там «Старт», если он его покажет, и пришли файлы.":"Бот заявок сейчас не отвечает, файлы можно будет добавить позже."}</p>`,
  fother:()=>head(FTITLE.fother,"Всё, чему не нашлось места в других разделах. Если что-то отсюда уже есть там, здесь это лучше стереть.")+`<div class="fld"><textarea class="in" id="f-other" data-f="other" maxlength="8000" aria-label="Другое">${esc(P.form.other)}</textarea></div>`,
  text:()=>head("Как это прочитает бот")+`<pre id="txt">${esc(T||EMPTY)}</pre><p class="mute">Рекламу курсов и закрытые наборы бот не присылает никому.</p>`,
@@ -334,7 +350,7 @@ function show(s){
   // Found by the search: shown where it is, in colour for a moment.
   let e=aim&&$(aim);aim=null;if(e){e=e.type=="radio"||e.type=="checkbox"?e.closest(".opt,.row"):e.closest(".fld,fieldset")||e;e.scrollIntoView({block:"center"});e.classList.add("hit");setTimeout(()=>e.classList.remove("hit"),2500)}}
 // Files come through the chat: what is there now, after coming back from it.
-async function recount(){try{const r=await api();if(!r.ok)return;const s=await r.json();P.files=s.files||{};FT=s.form_text;BOT=s.bot;if(cur=="ffile")show(cur)}catch{}}
+async function recount(){try{const r=await api();if(!r.ok)return;const s=await r.json();FT=s.form_text;BOT=s.bot;if(!waiting())setFiles(s.files)}catch{}}
 const sure=(t,f)=>{try{tg.showConfirm(t,ok=>{if(ok)f()})}catch{f()}};
 
 /* ---------- taps ---------- */
@@ -350,7 +366,7 @@ addEventListener("click",e=>{const t=e.target.closest("button");if(!t)return;con
   if(d.go)return go(d.go);
   if(d.hit){const h=hits[d.hit];if(h.s=="home")q="";aim=h.id;return go(h.s)}
   if(d.add){try{tg.openTelegramLink(`https://t.me/${BOT}?start=add_${d.add}`)}catch{}return}
-  if(d.del)return sure("Убрать эти файлы из анкеты?",()=>{delete P.files[d.del];put("files",null,d.del);show("ffile")});
+  if(d.del)return sure("Убрать эти файлы из анкеты?",()=>{const ids=P.files[d.del]||[];dropFiles(d.del,ids);put("files",ids,d.del);show("ffile")});
   if(d.a)return act(d.a);
   if(d.pg){page+=+d.pg;msg="";return paintCal()}
   if(d.g){sel=new Set(d.g.split(","));from=null;msg="";return paintCal()}

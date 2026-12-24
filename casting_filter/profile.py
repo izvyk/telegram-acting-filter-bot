@@ -134,6 +134,7 @@ def _line(limit: int):
     def check(v):
         if not isinstance(v, str) or len(v) > limit:
             raise ValueError
+        v.encode()  # half an emoji: a ValueError here, not later in the database
         return " ".join(v.split())
     return check
 
@@ -142,6 +143,7 @@ def _text(limit: int):
     def check(v):
         if not isinstance(v, str) or len(v) > limit:
             raise ValueError
+        v.encode()
         return v.strip()
     return check
 
@@ -275,8 +277,9 @@ def patch(answers: dict, change: dict, today: dt.date) -> tuple[dict, list[str]]
                 bad.append(key)
                 continue
             if value in (None, "", [], False):
-                # Whom the castings are for: changed, never cleared.
-                if key == "sex":
+                # Whom the castings are for: changed, never cleared (the age
+                # once castings go by these answers).
+                if key == "sex" or (key == "age" and answers.get("started")):
                     bad.append(key)
                 else:
                     new.pop(key, None)

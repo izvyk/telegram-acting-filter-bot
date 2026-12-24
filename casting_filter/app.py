@@ -825,7 +825,7 @@ class App:
             "text": profile.render(answers, dt.datetime.now(MSK).date()),
         } | ({} if self.apply is None else {
             "form": self.form_of(uid) | {"other": self.store.get(f"anketa:{uid}") or ""},
-            "files": {k: len(ids) for k, ids in self.files_of(uid).items()},
+            "files": self.files_of(uid),
             "form_text": self.anketa_of(uid) or "",
             "bot": self.apply.name,
         })
@@ -867,9 +867,11 @@ class App:
             self.store.set(f"form:{uid}", json.dumps(new, ensure_ascii=False))
             bad += refused
         if files is not None:
-            # The Mini App only takes files away; they come through the chat.
-            if isinstance(files, dict) and all(k in form.FILES and v is None for k, v in files.items()):
-                self.set_files(uid, {k: ids for k, ids in self.files_of(uid).items() if k not in files})
+            # The Mini App only takes files away, those the person saw there:
+            # sent late, it must not take newer ones. They come through the chat.
+            if isinstance(files, dict) and all(k in form.FILES and isinstance(v, list) for k, v in files.items()):
+                left = {k: [i for i in ids if i not in files.get(k, [])] for k, ids in self.files_of(uid).items()}
+                self.set_files(uid, {k: ids for k, ids in left.items() if ids})
             else:
                 bad.append("files")
         return bad
@@ -898,7 +900,7 @@ class App:
         elif maybe is not None:
             bad.append("maybe")
         if bad:
-            log.warning("Mini App: refused from %s: %s", uid, ", ".join(bad))
+            log.warning("Mini App: refused from %s: %r", uid, bad[:20])  # %r: a key may have line breaks
         return bad
 
     def _app_button(self, text: str = "Открыть профиль", screen: str = ""):
@@ -1723,6 +1725,8 @@ class App:
             if self.store.is_member(uid) or self.store.get(f"expired:{uid}") is not None:
                 continue
             until = self.store.member_until(uid)
+            if until is None:
+                continue  # /kick came while someone else's was being sent
             self._drop_sending(uid)
             if await self.tell(f"expired:{uid}:{until}",
                                f"У {name} вышел срок, бот для него(неё) замолчал. Профиль сохранён.\n"

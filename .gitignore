@@ -10,3 +10,4 @@ state/
 .claude/
 .wrangler/
 node_modules/
+cloudflare-api-token

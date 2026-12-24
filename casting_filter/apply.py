@@ -301,25 +301,25 @@ class ApplyBot:
         m = re.match(r"^(/\w+)(?:@\w+)?\s*(.*)$", text, re.S)
         cmd = m.group(1).lower() if m else ""
         try:
-            if kind := self.adding(uid, ev.message):
-                await self.add_file(ev, uid, kind)
+            parts = [ev.message]
+            if (gid := ev.message.grouped_id) and not cmd:
+                # The parts of an album come one by one: answered once, together.
+                if gid in self.albums:
+                    self.albums[gid].append(ev.message)
+                    return
+                self.albums[gid] = parts
+                await asyncio.sleep(ALBUM_COLLECT)
+                parts = sorted(self.albums.pop(gid), key=lambda x: x.id)
+            if kind := self.adding(uid, parts):
+                await self.add_files(ev, uid, kind, parts)
             elif cmd == "/start" and m.group(2).removeprefix("add_") in forms.FILES:
                 await self.cmd_add(ev, uid, m.group(2).removeprefix("add_"))
             elif cmd == "/anketa":
                 await self.cmd_anketa(ev, uid)
             elif cmd or not (text or ev.message.media):
                 await self.cmd_start(ev, uid)
-            elif gid := ev.message.grouped_id:
-                # The parts of an album come one by one: answered once, together.
-                if gid in self.albums:
-                    self.albums[gid].append(ev.message)
-                    return
-                self.albums[gid] = [ev.message]
-                await asyncio.sleep(ALBUM_COLLECT)
-                parts = sorted(self.albums.pop(gid), key=lambda x: x.id)
-                await self.answer(uid, parts)
             else:
-                await self.answer(uid, [ev.message])
+                await self.answer(uid, parts)
         except Exception as e:
             # Not the text: it may be the form, with a name and a phone.
             log.exception("application bot: handling %s failed", cmd or "a message")
@@ -356,15 +356,21 @@ class ApplyBot:
     # Photos and videos to attach. Only the messages' ids are kept: the files
     # stay in this chat, at Telegram, and are sent again from there.
 
-    def adding(self, uid: int, m) -> str | None:
-        """The kind of files being added, if this message is one of them. A
-        text, a file with a caption or a post from a channel is a casting
-        again, and ends the adding."""
+    def _forwarded_casting(self, m) -> bool:
+        """From a channel, or a copy the filter bot sent (its pictures come
+        without a caption when the text doesn't fit)."""
+        who = m.fwd_from and m.fwd_from.from_id
+        return isinstance(who, types.PeerChannel) or (
+            isinstance(who, types.PeerUser) and who.user_id == self.app.bot_id)
+
+    def adding(self, uid: int, parts: list) -> str | None:
+        """The kind of files being added, if this message (or album) is some
+        of them. A text, a file with a caption or a forwarded casting is a
+        casting again, and ends the adding."""
         kind, _, at = (self.app.store.get(f"adding:{uid}") or "").partition(" ")
         if not kind:
             return None
-        own = m.media and not (m.raw_text or "").strip() and not (
-            m.fwd_from and isinstance(m.fwd_from.from_id, types.PeerChannel))
+        own = all(m.media and not (m.raw_text or "").strip() and not self._forwarded_casting(m) for m in parts)
         if own and time.time() - int(at) < ADD_TTL:
             return kind
         self.app.store.delete(f"adding:{uid}")
@@ -381,28 +387,24 @@ class ApplyBot:
                          "прикладывать к заявкам, когда кастинг это просит. Не удаляй потом эти "
                          "сообщения: файлы я беру из них.")
 
-    async def add_file(self, ev, uid: int, kind: str) -> None:
-        m, name = ev.message, forms.FILES[kind]
-        if not _fits(m, kind):
-            await ev.respond("Здесь нужно видео." if kind == "video" else "Здесь нужно фото.")
+    async def add_files(self, ev, uid: int, kind: str, parts: list) -> None:
+        self.app.store.set(f"adding:{uid}", f"{kind} {int(time.time())}")
+        wrong = "Здесь нужно видео." if kind == "video" else "Здесь нужно фото."
+        fit = [m.id for m in parts if _fits(m, kind)]
+        if not fit:
+            await ev.respond(wrong)
             return
         files = self.app.files_of(uid)
-        ids = files.setdefault(kind, [])
-        full = len(ids) >= forms.MAX_FILES
-        if not full:
-            ids.append(m.id)
-            self.app.set_files(uid, files)
-        self.app.store.set(f"adding:{uid}", f"{kind} {int(time.time())}")
-        if gid := m.grouped_id:  # one answer to an album
-            if gid in self.albums:
-                return
-            self.albums[gid] = []
-            await asyncio.sleep(ALBUM_COLLECT)
-            self.albums.pop(gid)
-        count = len(self.app.files_of(uid).get(kind, []))
-        await ev.respond(f"Больше {forms.MAX_FILES} не помещается, лишнее не сохранил. Убрать старые можно в анкете."
-                         if full else f"Сохранил. Всего «{name}»: {count}. Можно прислать ещё.",
-                         buttons=self.form_button("Вернуться в анкету"))
+        ids = files.get(kind, []) + fit
+        files[kind] = ids[:forms.MAX_FILES]
+        self.app.set_files(uid, files)
+        if len(ids) > forms.MAX_FILES:
+            text = f"Больше {forms.MAX_FILES} не помещается, лишнее не сохранил. Убрать старые можно в анкете."
+        else:
+            text = f"Сохранил. Всего «{forms.FILES[kind]}»: {len(ids)}. Можно прислать ещё."
+        if len(fit) < len(parts):
+            text += f" Остальное не подошло. {wrong}"
+        await ev.respond(text, buttons=self.form_button("Вернуться в анкету"))
 
     async def attach(self, uid: int, kinds: list[str]) -> None:
         """Sends the person's files of these kinds, to forward along."""
@@ -416,7 +418,7 @@ class ApplyBot:
             album = [m.media for m in got if isinstance(m.media, types.MessageMediaPhoto)
                      or (m.video and not m.video_note and not m.gif)]
             alone = [m.media for m in got if m.media not in album]
-            for part in ([album] if album else []) + alone:
+            for part in ([album] if len(album) > 1 else album) + alone:
                 await self.client.send_file(uid, part)
             if len(got) < len(ids):
                 await self.send(uid, f"⚠️ Часть файлов пропала ({forms.FILES[kind]}): сообщения с ними удалены. "
