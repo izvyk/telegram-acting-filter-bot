@@ -2,7 +2,9 @@
 same people (the owner and those he invited), in a chat of its own.
 
 Someone forwards it a casting, or taps "📝 Заявка" under a casting from the
-filter bot, and it writes the reply to send, from their form (/anketa). Only
+filter bot, and it writes the reply to send, from their form (form.py, filled
+in in the Mini App, or a text sent with /anketa), and attaches the photos and
+videos the post asks for, if they were given to it in this chat. Only
 what the form says goes in; every item the post asks for is there, and what
 the form doesn't answer, or what they must decide themselves, is marked. It
 also says where to send it, and says so when it couldn't read the whole post.
@@ -12,10 +14,12 @@ import asyncio
 import html
 import logging
 import re
+import time
 from dataclasses import dataclass
 
-from telethon import TelegramClient, errors, events, functions, types, utils
+from telethon import Button, TelegramClient, errors, events, functions, types, utils
 
+from . import form as forms
 from .app import MAX_IMAGES, RECONNECT, QuietSession, _describe, _link, _photo_size, _username
 from .llm import BAD_REQUEST, Classifier, Draft, _outage, anthropic_model, decision_model
 
@@ -44,12 +48,19 @@ ANKETA_HOWTO = """\
 театр, реклама), навыки, языки, контакты, ссылки на фото, видеовизитку, портфолио. \
 Что будет в анкете, то и пойдёт в заявки, ничего сверх этого я не добавлю."""
 
+# With the Mini App (webapp_url).
+FORM_HOWTO = """\
+Сначала заполни анкету для заявок: ФИО, контакты, опыт, ссылки. Рост, размеры и \
+внешность я беру из твоего профиля. Что будет в анкете, то и пойдёт в заявки, \
+ничего сверх этого я не добавлю."""
+
 # A link to a post: t.me/<name>/<id> or t.me/c/<id>/<id>.
 POST_LINK = re.compile(
     r"(?<![\w.-])(?:https?://)?(?:www\.)?(?:t|telegram)\.me/(?:c/(?P<cid>\d+)|(?:s/)?(?P<name>[a-z]\w{3,31}))"
     r"/(?P<msg>\d+)(?:\?\S*)?",
     re.IGNORECASE,
 )
+ADD_TTL = 900  # s; how long after "Добавить" photos are saved, not read as a casting
 ALBUM_COLLECT = 2  # s; the parts of a forwarded album arrive one by one
 ALBUM_SPAN = 10  # messages around a post searched for the rest of its album
 READ_TIMEOUT = 60  # s; reading a post through the reader account
@@ -80,6 +91,16 @@ def _own_link(msgs) -> str | None:
                     and POST_LINK.search(e.url)):
                 return e.url
     return None
+
+
+def _fits(m, kind: str) -> bool:
+    """Whether a message holds a file of this kind that can be sent again."""
+    if getattr(m.media, "ttl_seconds", None):
+        return False  # opens once
+    if isinstance(m.media, types.MessageMediaPhoto):
+        return kind != "video"
+    mime = getattr(getattr(m.media, "document", None), "mime_type", None) or ""
+    return mime.startswith("video/" if kind == "video" else "image/")
 
 
 @dataclass
@@ -249,7 +270,17 @@ class ApplyBot:
         return uid == self.app.owner or self.app.store.is_member(uid)
 
     def anketa(self, uid: int) -> str | None:
-        return self.app.store.get(f"anketa:{uid}")
+        return self.app.anketa_of(uid)
+
+    def howto(self) -> str:
+        return FORM_HOWTO if self.app.web else "Сначала пришли анкету.\n\n" + ANKETA_HOWTO
+
+    def form_button(self, text: str = "Заполнить анкету"):
+        """To the filter bot, whose button opens the Mini App: Telegram signs
+        it for the bot it was opened from, and the profile is that one's."""
+        if self.app.web and self.app.bot_name:
+            return Button.url(text, f"https://t.me/{self.app.bot_name}?start=form")
+        return None
 
     async def send(self, uid: int, text: str, **kwargs):
         return await self.client.send_message(uid, text, link_preview=False, **kwargs)
@@ -270,7 +301,11 @@ class ApplyBot:
         m = re.match(r"^(/\w+)(?:@\w+)?\s*(.*)$", text, re.S)
         cmd = m.group(1).lower() if m else ""
         try:
-            if cmd == "/anketa":
+            if kind := self.adding(uid, ev.message):
+                await self.add_file(ev, uid, kind)
+            elif cmd == "/start" and m.group(2).removeprefix("add_") in forms.FILES:
+                await self.cmd_add(ev, uid, m.group(2).removeprefix("add_"))
+            elif cmd == "/anketa":
                 await self.cmd_anketa(ev, uid)
             elif cmd or not (text or ev.message.media):
                 await self.cmd_start(ev, uid)
@@ -293,32 +328,106 @@ class ApplyBot:
 
     async def cmd_start(self, ev, uid: int) -> None:
         text = HELP.format(filter=f"@{self.app.bot_name}" if self.app.bot_name else "бота с кастингами")
+        if self.app.web:
+            text = text.replace("показать анкету; /anketa и текст — заменить её", "показать и изменить анкету")
         if not self.anketa(uid):
-            text = "Сначала пришли анкету.\n\n" + ANKETA_HOWTO + "\n\n" + text
-        await ev.respond(text, parse_mode=None)
+            text = self.howto() + "\n\n" + text
+        await ev.respond(text, parse_mode=None, buttons=self.form_button("Открыть анкету"))
 
     async def cmd_anketa(self, ev, uid: int) -> None:
         full = with_links([ev.message])
         form = re.sub(r"^/\w+(?:@\w+)?\s*", "", full, count=1).strip()
         if form:
             self.app.store.set(f"anketa:{uid}", form)
-            await ev.respond(f"Анкета сохранена ({len(form)} символов):", parse_mode=None)
+            await ev.respond("Сохранил в анкету, в раздел «Другое»:" if self.app.web
+                             else f"Анкета сохранена ({len(form)} символов):", parse_mode=None)
         elif current := self.anketa(uid):
             form = current
-            await ev.respond("Твоя анкета (чтобы заменить: /anketa и весь новый текст):", parse_mode=None)
+            await ev.respond("Твоя анкета, как я её читаю:" if self.app.web
+                             else "Твоя анкета (чтобы заменить: /anketa и весь новый текст):",
+                             parse_mode=None, buttons=self.form_button("Изменить анкету"))
         else:
-            await ev.respond(ANKETA_HOWTO, parse_mode=None)
+            await ev.respond(self.howto(), parse_mode=None, buttons=self.form_button())
             return
         # In blocks a tap copies, to change it and send it back.
         for chunk in pre_chunks(form):
             await ev.respond(chunk, parse_mode="html")
+
+    # Photos and videos to attach. Only the messages' ids are kept: the files
+    # stay in this chat, at Telegram, and are sent again from there.
+
+    def adding(self, uid: int, m) -> str | None:
+        """The kind of files being added, if this message is one of them. A
+        text, a file with a caption or a post from a channel is a casting
+        again, and ends the adding."""
+        kind, _, at = (self.app.store.get(f"adding:{uid}") or "").partition(" ")
+        if not kind:
+            return None
+        own = m.media and not (m.raw_text or "").strip() and not (
+            m.fwd_from and isinstance(m.fwd_from.from_id, types.PeerChannel))
+        if own and time.time() - int(at) < ADD_TTL:
+            return kind
+        self.app.store.delete(f"adding:{uid}")
+        return None
+
+    async def cmd_add(self, ev, uid: int, kind: str) -> None:
+        """"Добавить" in the Mini App, which opened this chat."""
+        if self.app.files_of(uid).get(kind):
+            await ev.respond(f"Сейчас сохранено ({forms.FILES[kind]}):")
+            await self.attach(uid, [kind])
+        self.app.store.set(f"adding:{uid}", f"{kind} {int(time.time())}")
+        what = "видео" if kind == "video" else "фото, одно или несколько"
+        await ev.respond(f"Пришли сюда {what}, без подписи. Сохраню как «{forms.FILES[kind]}» и буду "
+                         "прикладывать к заявкам, когда кастинг это просит. Не удаляй потом эти "
+                         "сообщения: файлы я беру из них.")
+
+    async def add_file(self, ev, uid: int, kind: str) -> None:
+        m, name = ev.message, forms.FILES[kind]
+        if not _fits(m, kind):
+            await ev.respond("Здесь нужно видео." if kind == "video" else "Здесь нужно фото.")
+            return
+        files = self.app.files_of(uid)
+        ids = files.setdefault(kind, [])
+        full = len(ids) >= forms.MAX_FILES
+        if not full:
+            ids.append(m.id)
+            self.app.set_files(uid, files)
+        self.app.store.set(f"adding:{uid}", f"{kind} {int(time.time())}")
+        if gid := m.grouped_id:  # one answer to an album
+            if gid in self.albums:
+                return
+            self.albums[gid] = []
+            await asyncio.sleep(ALBUM_COLLECT)
+            self.albums.pop(gid)
+        count = len(self.app.files_of(uid).get(kind, []))
+        await ev.respond(f"Больше {forms.MAX_FILES} не помещается, лишнее не сохранил. Убрать старые можно в анкете."
+                         if full else f"Сохранил. Всего «{name}»: {count}. Можно прислать ещё.",
+                         buttons=self.form_button("Вернуться в анкету"))
+
+    async def attach(self, uid: int, kinds: list[str]) -> None:
+        """Sends the person's files of these kinds, to forward along."""
+        files = self.app.files_of(uid)
+        for kind in kinds:
+            ids = files.get(kind)
+            if not ids:
+                continue
+            got = [m for m in await self.client.get_messages(uid, ids=ids) if m is not None and m.media]
+            # An album takes photos and ordinary videos; anything else goes alone.
+            album = [m.media for m in got if isinstance(m.media, types.MessageMediaPhoto)
+                     or (m.video and not m.video_note and not m.gif)]
+            alone = [m.media for m in got if m.media not in album]
+            for part in ([album] if album else []) + alone:
+                await self.client.send_file(uid, part)
+            if len(got) < len(ids):
+                await self.send(uid, f"⚠️ Часть файлов пропала ({forms.FILES[kind]}): сообщения с ними удалены. "
+                                     "Убери их в анкете и добавь заново.", parse_mode=None)
 
     # Writing the reply
 
     async def answer(self, uid: int, msgs: list) -> None:
         """A casting someone forwarded or pasted: the reply, in this chat."""
         if not self.anketa(uid):
-            await self.send(uid, "Сначала пришли анкету.\n\n" + ANKETA_HOWTO, parse_mode=None)
+            await self.send(uid, self.howto(), parse_mode=None, buttons=self.form_button())
             return
         note = await self.send(uid, "✍️ Пишу заявку…")
         try:
@@ -342,8 +451,8 @@ class ApplyBot:
     async def _from_button(self, uid: int, peer: int, msg_id: int) -> str | None:
         try:
             if not self.anketa(uid):
-                await self.send(uid, "Сначала пришли анкету, потом снова нажми «📝 Заявка».\n\n"
-                                + ANKETA_HOWTO, parse_mode=None)
+                await self.send(uid, self.howto() + "\n\nПотом снова нажми «📝 Заявка».",
+                                parse_mode=None, buttons=self.form_button())
                 return None
             note = await asyncio.wait_for(self.send(uid, "✍️ Пишу заявку…"), READ_TIMEOUT)
         except (errors.FloodWaitError, ConnectionError, OSError, asyncio.TimeoutError) as e:
@@ -377,15 +486,16 @@ class ApplyBot:
         if not src.text.strip() and not src.images:
             await note.edit("В сообщении нет ни текста, ни картинок. Перешли пост с кастингом.", parse_mode=None)
             return
-        anketa = self.anketa(uid)
+        anketa, files = self.anketa(uid), self.app.files_of(uid)
+        rules = forms.rules(self.app.form_of(uid), files, bool(self.app.store.get(f"anketa:{uid}")))
         warnings = [src.warning] if src.warning else []
         try:
-            draft = await self.llm.draft(anketa, src.text, src.images or [])
+            draft = await self.llm.draft(anketa, src.text, src.images or [], rules)
         except BAD_REQUEST as e:
             if not src.images or _outage(e) is not None:
                 raise
             # The gateway may not take these images: the text alone, said so.
-            draft = await self.llm.draft(anketa, src.text, [])
+            draft = await self.llm.draft(anketa, src.text, [], rules)
             warnings.append(TEXT_ONLY)
         draft = guard(draft, anketa, src.text)
         log.info("application bot: reply for %s: %d items, %d to check or fill in", uid, len(draft.items),
@@ -394,6 +504,11 @@ class ApplyBot:
         await note.edit(first, parse_mode="html", link_preview=False)
         for chunk in rest:
             await self.send(uid, chunk, parse_mode="html")
+        try:
+            await self.attach(uid, [k for k in forms.FILES if k in draft.files and files.get(k)])
+        except Exception as e:  # the text is there already
+            log.warning("application bot: files for %s: %s", uid, type(e).__name__)
+            await self.send(uid, "⚠️ Файлы приложить не получилось, приложи их сам.", parse_mode=None)
 
     async def source(self, msgs: list) -> Source:
         """The casting's text and images.

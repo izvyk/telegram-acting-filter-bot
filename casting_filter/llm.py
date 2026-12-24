@@ -294,7 +294,7 @@ answer "да". Всё, что сверх этого (траты за свой с
 
 5. deadline — до какого срока принимают заявки, только если пост прямо это пишет \
 («заявки до 15.12»). Дата съёмки, коллбэка или примерки — не срок. Иначе null.
-
+{rules}
 Ответь только JSON-объектом без пояснений вокруг:
 {{"subject": {{"text": "...", "status": "ok" | "self"}} | null, \
 "items": [{{"ask": "...", "answer": "...", "label": true | false, \
@@ -324,6 +324,7 @@ class Draft:
     deadline: str | None
     subject: DraftItem | None = None  # the subject or first line; its ask is ""
     extra: list[str] = field(default_factory=list)  # asked besides the text
+    files: list[str] = field(default_factory=list)  # which of the person's to attach (form.FILES)
 
 
 def _str(v) -> str:
@@ -398,7 +399,9 @@ def _draft(raw: str) -> Draft:
         subject = _item(sub, "")
     extra = data.get("extra") or []
     extra = [x for x in (_str(e) for e in (extra if isinstance(extra, list) else [extra])) if _said(x)]
-    return Draft(items, _maybe(data.get("send_to")), _maybe(data.get("deadline")), subject, extra)
+    files = data.get("files")
+    files = [f for f in files if isinstance(f, str)] if isinstance(files, list) else []
+    return Draft(items, _maybe(data.get("send_to")), _maybe(data.get("deadline")), subject, extra, files)
 
 
 def _json(raw: str) -> dict:
@@ -477,9 +480,12 @@ class Classifier:
             raise ValueError(f"{self.model} writes no text, and there's no fallback model that does")
         return self.fallback
 
-    async def draft(self, anketa: str, text: str, images: list[bytes]) -> Draft:
-        """What a post asks for and the person's form's answer to each."""
-        system = DRAFT_PROMPT.format(anketa=anketa, today=dt.date.today().strftime("%d.%m.%Y"))
+    async def draft(self, anketa: str, text: str, images: list[bytes], rules: str = "") -> Draft:
+        """What a post asks for and the person's form's answer to each.
+        rules: which of the form's answers to use when (form.rules)."""
+        if rules:
+            rules = "\nОб анкете этого актёра (важнее сказанного выше):\n" + rules + "\n"
+        system = DRAFT_PROMPT.format(anketa=anketa, today=dt.date.today().strftime("%d.%m.%Y"), rules=rules)
         reply, _, _ = await self._writer()._chat(system, text, images)
         return _draft(reply)
 

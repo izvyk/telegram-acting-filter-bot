@@ -19,6 +19,7 @@ import datetime as dt
 import getpass
 import hashlib
 import io
+import json
 import logging
 import os
 import re
@@ -33,7 +34,9 @@ import openai
 from telethon import Button, TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import SQLiteSession
 
+from . import form, profile
 from .config import Config
+from .decision import MSK
 from .llm import Classifier, NoCredit
 from .store import Store
 
@@ -83,8 +86,8 @@ TEXT_MAX = 4000  # a message may have 4096
 COPY_DROP = (types.MessageEntityCustomEmoji, types.MessageEntityMentionName, types.InputMessageEntityMentionName)
 # The button under a sent casting to say the filter got it wrong, and how it
 # looks once tapped (a second tap takes the mark back).
-MISS = "👎 Мимо"
-MISSED = "✅ Отмечено: мимо · отменить"
+MISS = "Не по профилю"
+MISSED = "Отмечено · отменить"
 # A casting sent within this long, among the last SAME_RECENT sent to a
 # person, isn't sent again: the model is asked if a new hit is one of them.
 # Copies come in a batch, close together, but other castings can come in
@@ -161,6 +164,12 @@ LIST_COMMANDS = [
     ("add", "Добавить чат, где я уже есть, по названию"),
     ("remove", "Перестать смотреть чат и выйти из него"),
 ]
+# With the Mini App: after "profile" in the menus, and in the helps instead
+# of the line about the profile as a text.
+DATES_COMMAND = ("dates", "Отметить, когда не можешь работать")
+PROFILE_LINE = "/profile — показать профиль; /profile и текст — заменить его"
+WEBAPP_LINES = ("/profile — посмотреть и изменить профиль\n"
+                "/dates — отметить, когда не можешь работать")
 
 HELP = """\
 Я смотрю чаты из своего списка и присылаю кастинги, которые могут тебе подойти \
@@ -172,8 +181,10 @@ HELP = """\
 /add и название — добавить чат, где я уже есть
 /status — что происходит
 /maybe — присылать ли сомнительные кастинги
-/invite — ссылка-приглашение: кастинги по своему профилю из этих же чатов
+/invite — ссылка-приглашение: кастинги по своему профилю из этих же чатов; \
+/invite 30 — на 30 дней
 /users — кого ты пригласил; /kick и номер — убрать
+/extend, номер из /users и число дней — продлить
 /admin и номер из /users — разрешить или запретить ему менять список чатов
 Ссылка на чат, пост или папку — смотреть эти чаты"""
 
@@ -198,6 +209,10 @@ MAYBE_STATE = {
 }
 
 INVITE_TTL = 7 * 86400  # s; an /invite link not used by then no longer works
+MAX_DAYS = 3650  # the longest time /invite and /extend give
+
+WEBAPP_HOWTO = ("Расскажи о себе, чтобы я знал, какие кастинги присылать: открой профиль "
+                "и ответь на то, что для тебя важно.")
 
 PROFILE_HOWTO = """\
 Пришли /profile и дальше текст целиком, своими словами. Я учитываю только то, что \
@@ -535,6 +550,23 @@ def _describe(e: BaseException | None) -> str:
     return f"{type(e).__name__}: {e}"[:300]
 
 
+def _days(arg: str) -> int | None:
+    """A number of days as typed ("30", "30 дней"), None if it isn't one."""
+    m = re.fullmatch(r"(\d{1,4})\s*(?:д|дн|день|дня|дней)?\.?", arg.strip().lower())
+    return int(m.group(1)) if m and 1 <= int(m.group(1)) <= MAX_DAYS else None
+
+
+def _end_of_day(start: float, days: int) -> int:
+    """The end (in Moscow) of the day that many days after start's: "до 22.01"
+    then holds for all of the 22nd."""
+    day = dt.datetime.fromtimestamp(start, MSK).date() + dt.timedelta(days=days + 1)
+    return int(dt.datetime.combine(day, dt.time(), MSK).timestamp())
+
+
+def _last_day(until: int) -> str:
+    return dt.datetime.fromtimestamp(until - 1, MSK).strftime("%d.%m.%Y")
+
+
 def _ago(seconds: float) -> str:
     minutes = int(seconds) // 60
     if minutes < 120:
@@ -659,6 +691,11 @@ class App:
         # The application bot (APPLY_BOT_TOKEN): replies to castings from
         # each person's form; a "📝 Заявка" button under each casting.
         self.apply = None
+        # The Mini App's server side, if it has an address.
+        self.web = None
+        if cfg.webapp_url and cfg.webapp_socket:
+            from .web import Web
+            self.web = Web(self, cfg.webapp_socket)
         if cfg.apply_bot_token:
             from .apply import ApplyBot
             self.apply = ApplyBot(self, cfg.apply_bot_token)
@@ -756,8 +793,126 @@ class App:
     def profile(self) -> str | None:
         return self.profile_of(self.owner)
 
-    def profile_of(self, uid: int) -> str | None:
-        return self.store.get("profile" if uid == self.owner else f"profile:{uid}")
+    def _own_key(self, key: str, uid: int) -> str:
+        return key if uid == self.owner else f"{key}:{uid}"
+
+    def has_access(self, uid: int) -> bool:
+        return uid == self.owner or self.store.is_member(uid)
+
+    def answers(self, uid: int) -> dict:
+        """The profile filled in in the Mini App (profile.py); "started":
+        castings go by it, not by the text sent with /profile."""
+        return json.loads(self.store.get(self._own_key("answers", uid)) or "{}")
+
+    def profile_of(self, uid: int, day: dt.date | None = None) -> str | None:
+        """What the filter reads about someone, for a post of that day (today
+        by default)."""
+        answers = self.answers(uid)
+        if answers.get("started"):
+            return profile.render(answers, day or dt.datetime.now(MSK).date())
+        return self.store.get(self._own_key("profile", uid))
+
+    def profile_state(self, uid: int) -> dict:
+        """What the Mini App shows."""
+        answers = self.answers(uid)
+        started = bool(answers.pop("started", False))
+        return {
+            "answers": answers,
+            "started": started,
+            # Castings go by the text sent earlier until these answers are started.
+            "old": not started and self.store.get(self._own_key("profile", uid)) is not None,
+            "maybe": self.wants_maybe(uid),
+            "text": profile.render(answers, dt.datetime.now(MSK).date()),
+        } | ({} if self.apply is None else {
+            "form": self.form_of(uid) | {"other": self.store.get(f"anketa:{uid}") or ""},
+            "files": {k: len(ids) for k, ids in self.files_of(uid).items()},
+            "form_text": self.anketa_of(uid) or "",
+            "bot": self.apply.name,
+        })
+
+    # The second part of the profile (form.py), for the application bot only.
+
+    def form_of(self, uid: int) -> dict:
+        return json.loads(self.store.get(f"form:{uid}") or "{}")
+
+    def files_of(self, uid: int) -> dict[str, list[int]]:
+        """The photos and videos to attach: messages in the application
+        bot's chat, by kind (form.FILES)."""
+        return json.loads(self.store.get(f"files:{uid}") or "{}")
+
+    def set_files(self, uid: int, files: dict[str, list[int]]) -> None:
+        self.store.set(f"files:{uid}", json.dumps(files))
+
+    def anketa_of(self, uid: int) -> str | None:
+        """What the application bot writes from; None if it wasn't filled in."""
+        filled, other = self.form_of(uid), self.store.get(f"anketa:{uid}") or ""
+        if not filled and not other:
+            return None
+        return form.render(filled, self.answers(uid), other, dt.datetime.now(MSK).date())
+
+    def _change_form(self, uid: int, change, files) -> list[str]:
+        bad = []
+        if change is not None:
+            change = dict(change) if isinstance(change, dict) else change
+            if isinstance(change, dict) and "other" in change:
+                try:
+                    other = form.OTHER(change.pop("other") or "")
+                    if other:
+                        self.store.set(f"anketa:{uid}", other)
+                    else:
+                        self.store.delete(f"anketa:{uid}")
+                except ValueError:
+                    bad.append("form.other")
+            new, refused = form.patch(self.form_of(uid), change)
+            self.store.set(f"form:{uid}", json.dumps(new, ensure_ascii=False))
+            bad += refused
+        if files is not None:
+            # The Mini App only takes files away; they come through the chat.
+            if isinstance(files, dict) and all(k in form.FILES and v is None for k, v in files.items()):
+                self.set_files(uid, {k: ids for k, ids in self.files_of(uid).items() if k not in files})
+            else:
+                bad.append("files")
+        return bad
+
+    def change_answers(self, uid: int, change: dict) -> list[str]:
+        """Saves a change made in the Mini App; the keys refused."""
+        change = dict(change)
+        form_bad = self._change_form(uid, change.pop("form", None), change.pop("files", None))
+        maybe, start = change.pop("maybe", None), change.pop("started", None)
+        answers, bad = profile.patch(self.answers(uid), change, dt.datetime.now(MSK).date())
+        bad += form_bad
+        if start is not None:
+            # Without these two the roles of everyone would come.
+            if start is True and answers.get("sex") and answers.get("age"):
+                if not answers.get("started"):
+                    log.info("user %s: castings by the Mini App's profile from now on", uid)
+                    self.wake.set()
+                answers["started"] = True
+            else:
+                bad.append("started")
+        self.store.set(self._own_key("answers", uid), json.dumps(answers, ensure_ascii=False))
+        if maybe is True:
+            self.store.delete(self._own_key("no_maybe", uid))
+        elif maybe is False:
+            self.store.set(self._own_key("no_maybe", uid), "1")
+        elif maybe is not None:
+            bad.append("maybe")
+        if bad:
+            log.warning("Mini App: refused from %s: %s", uid, ", ".join(bad))
+        return bad
+
+    def _app_button(self, text: str = "Открыть профиль", screen: str = ""):
+        """A button that opens the Mini App."""
+        url = self.cfg.webapp_url + "/" + (f"?s={screen}" if screen else "")
+        return types.KeyboardInlineButton(text, types.InlineButtonTypeWebView(url))
+
+    def _help(self, text: str) -> str:
+        return text.replace(PROFILE_LINE, WEBAPP_LINES) if self.web else text
+
+    def _commands(self, commands: list[tuple[str, str]]) -> list[types.BotCommand]:
+        if self.web and commands[0][0] == "profile":
+            commands = [commands[0], DATES_COMMAND, *commands[1:]]
+        return [types.BotCommand(c, d) for c, d in commands]
 
     def is_admin(self, uid: int) -> bool:
         """Someone besides the owner who may change the list of chats: set on
@@ -765,11 +920,11 @@ class App:
         return uid in self.cfg.admin_ids or (
             self.store.get(f"admin:{uid}") is not None and self.store.is_member(uid))
 
-    def audience(self) -> list[tuple[int, str]]:
+    def audience(self, day: dt.date | None = None) -> list[tuple[int, str]]:
         """(uid, profile) of everyone posts are checked for: the owner and the
-        users he invited, those with a profile."""
-        uids = [self.owner, *(uid for _, uid, _ in self.store.members())]
-        return [(uid, p) for uid in uids if (p := self.profile_of(uid))]
+        users he invited, those with a profile and time left. day: the post's."""
+        uids = [self.owner, *(uid for _, uid, _ in self.store.members() if self.store.is_member(uid))]
+        return [(uid, p) for uid in uids if (p := self.profile_of(uid, day))]
 
     def wants_maybe(self, uid: int) -> bool:
         """Whether to send the posts the model is unsure of (/maybe); yes by default."""
@@ -1090,6 +1245,11 @@ class App:
         self.quick_task = asyncio.create_task(self.quick_loop())
         # In the background, with a time limit: an unreachable DC must not
         # hold up the castings.
+        if self.web is not None:
+            try:
+                await self.web.start()
+            except Exception:
+                log.exception("the Mini App's server didn't start, carrying on without it")
         self.apply_task = asyncio.create_task(self._start_apply()) if self.apply is not None else None
         try:
             try:
@@ -1100,11 +1260,12 @@ class App:
                     functions.bots.SetBotCommandsRequest(
                         scope=types.BotCommandScopeDefault(),
                         lang_code="",
-                        commands=[types.BotCommand(c, d) for c, d in MEMBER_COMMANDS],
+                        commands=self._commands(MEMBER_COMMANDS),
                     )
                 )
-                # Their own menus: the owner's, the admins'.
-                admins = [u for _, u, _ in self.store.members() if self.is_admin(u)]
+                # Their own menus: the owner's, the admins'; with the Mini App
+                # everyone's, for the button.
+                admins = [u for _, u, _ in self.store.members() if self.web or self.is_admin(u)]
                 for uid in dict.fromkeys([self.owner, *admins, *self.cfg.admin_ids]):
                     await self.set_menu(uid)
             except asyncio.CancelledError:
@@ -1131,6 +1292,11 @@ class App:
                     await t
                 except BaseException:
                     pass
+            if self.web is not None:
+                try:
+                    await asyncio.wait_for(self.web.stop(), NOTIFY_TIMEOUT)
+                except Exception:
+                    log.exception("stopping the Mini App's server")
             await self.bot.disconnect()
             if self.apply is not None:
                 try:
@@ -1255,6 +1421,11 @@ class App:
             changed = None  # an admin's change to the list, for the owner
             if cmd == "/profile" and member:
                 await self.cmd_profile(ev, arg, uid)
+            elif cmd == "/dates" and member and self.web:
+                await ev.respond("Когда ты не можешь работать?",
+                                 buttons=self._app_button("Открыть календарь", "dates"))
+            elif cmd == "/start" and arg == "form" and member and self.web:  # from the application bot
+                await ev.respond("Анкета для заявок:", buttons=self._app_button("Открыть анкету", "form"))
             elif cmd == "/maybe" and member:
                 await self.cmd_maybe(ev, uid)
             elif cmd == "/list" and lists:
@@ -1271,7 +1442,9 @@ class App:
                 else:
                     await self.cmd_member_start(ev, uid)
             elif cmd == "/invite":
-                await self.cmd_invite(ev)
+                await self.cmd_invite(ev, arg)
+            elif cmd == "/extend":
+                await self.cmd_extend(ev, arg)
             elif cmd == "/users":
                 await self.cmd_users(ev)
             elif cmd == "/kick":
@@ -1311,7 +1484,14 @@ class App:
                 await self.bot(functions.bots.ResetBotCommandsRequest(scope=scope, lang_code=""))
             else:
                 await self.bot(functions.bots.SetBotCommandsRequest(
-                    scope=scope, lang_code="", commands=[types.BotCommand(c, d) for c, d in commands]))
+                    scope=scope, lang_code="", commands=self._commands(commands)))
+            # Left of the input field: the Mini App for those it opens for,
+            # else the list of commands.
+            peer = await self.bot.get_input_entity(uid)
+            await self.bot(functions.bots.SetBotMenuButtonRequest(
+                user_id=types.InputUser(peer.user_id, peer.access_hash),
+                button=types.BotMenuButton("Профиль", self.cfg.webapp_url + "/")
+                if self.web and self.has_access(uid) else types.BotMenuButtonDefault()))
         except Exception as e:
             (log.warning if uid == self.owner else log.info)("command menu for %s: %r", uid, e)
 
@@ -1335,16 +1515,31 @@ class App:
     async def cmd_start(self, ev) -> None:
         steps = []
         if not self.profile:
-            steps.append("Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n" + PROFILE_HOWTO)
+            steps.append(self._profile_howto())
         if not self.store.chats():
             steps.append(await self.add_howto())
         if await self.authorized_now() is False:
             steps.append(NOT_CONNECTED)
         elif self.store.get("trouble_since") is not None:
             steps.append("Сейчас что-то не так. Подробности: /status")
-        await ev.respond("\n\n".join(["Привет!", *steps, HELP]), parse_mode=None)
+        await ev.respond("\n\n".join(["Привет!", *steps, self._help(HELP)]), parse_mode=None,
+                         buttons=self._app_button() if self.web else None)
+
+    def _profile_howto(self) -> str:
+        return WEBAPP_HOWTO if self.web else (
+            "Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n" + PROFILE_HOWTO)
 
     async def cmd_profile(self, ev, arg: str, uid: int) -> None:
+        answers = self.answers(uid)
+        if self.web and (not arg or answers.get("started")):
+            text = self.profile_of(uid)
+            text = ("Профиль теперь меняется в приложении, а этот текст я не сохранил." if arg
+                    else f"Твой профиль, как я его читаю:\n\n{text}" if text else WEBAPP_HOWTO)
+            parts = [text[i:i + TEXT_MAX] for i in range(0, len(text), TEXT_MAX)]
+            for part in parts[:-1]:
+                await ev.respond(part, parse_mode=None)
+            await ev.respond(parts[-1], parse_mode=None, buttons=self._app_button("Изменить профиль"))
+            return
         if not arg:
             # Three messages: the profile alone in its own, so that copying it
             # whole to edit doesn't bring the howto and its example along.
@@ -1354,7 +1549,9 @@ class App:
                 # parse_mode=None: the text as written, ** and _ included.
                 await ev.respond(text, parse_mode=None)
             return
-        self.store.set("profile" if uid == self.owner else f"profile:{uid}", arg)
+        self.store.set(self._own_key("profile", uid), arg)
+        if answers.pop("started", None):  # the Mini App is off now: the text counts again
+            self.store.set(self._own_key("answers", uid), json.dumps(answers, ensure_ascii=False))
         self.wake.set()
         await ev.respond("Профиль сохранён. Новые посты буду проверять по нему.")
 
@@ -1377,31 +1574,45 @@ class App:
         sent = self.store.get(f"invite_link:{token}")
         if sent is None:
             return False
-        if time.time() - float(sent) > INVITE_TTL:
+        made, _, days = sent.partition(" ")  # "<time> <days>", no days: for good
+        if time.time() - float(made) > INVITE_TTL:
             self.store.delete(f"invite_link:{token}")
             await ev.respond("Это приглашение устарело. Попроси новое.")
             return True
         name = await _who(ev)
-        num = self.store.add_member(ev.sender_id, name)
+        until = _end_of_day(time.time(), int(days)) if days else None
+        num = self.store.add_member(ev.sender_id, name, until)
         self.store.delete(f"invite_link:{token}")  # one person per link
+        self.store.delete(f"expired:{ev.sender_id}")
         await self.set_menu(ev.sender_id)  # an admin's menu gets the member's commands
-        log.info("user %s joined as %d", ev.sender_id, num)
-        await ev.respond(
-            "Привет! Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n"
-            + PROFILE_HOWTO + "\n\n" + MEMBER_HELP,
-            parse_mode=None,
-        )
-        await self.tell(f"joined:{ev.sender_id}", f"По твоему приглашению пришёл(-ла) {name}. Все: /users")
+        log.info("user %s joined as %d%s", ev.sender_id, num, f" for {days} days" if days else "")
+        term = f"Кастинги будут приходить до {_last_day(until)} включительно.\n\n" if until else ""
+        if self.profile_of(ev.sender_id):  # back after their time ran out
+            text = "Снова привет! Твой профиль сохранился, проверь его: /profile\n\n" + term + self._help(MEMBER_HELP)
+        else:
+            text = "Привет! " + "\n\n".join(filter(None, [
+                self._profile_howto(), term.strip(), self._help(MEMBER_HELP)]))
+        await ev.respond(text, parse_mode=None, buttons=self._app_button() if self.web else None)
+        await self.tell(f"joined:{ev.sender_id}", f"По твоему приглашению пришёл(-ла) {name}"
+                        + (f", до {_last_day(until)} включительно" if until else "") + ". Все: /users")
         return True
 
-    async def cmd_invite(self, ev) -> None:
+    async def cmd_invite(self, ev, arg: str) -> None:
+        days = _days(arg) if arg else None
+        if arg and days is None:
+            await ev.respond("Напиши /invite, чтобы пригласить без срока, или /invite и число дней, "
+                             "например: /invite 30")
+            return
         if self.bot_name is None:
             self.bot_name = (await self.bot.get_me()).username
         token = secrets.token_urlsafe(12)
-        self.store.set(f"invite_link:{token}", str(time.time()))
+        self.store.set(f"invite_link:{token}", f"{time.time()} {days}" if days else str(time.time()))
+        term = (f"Срок: {days} дн. с того дня, как человек придёт. Потом бот для него замолчит, "
+                "а я тебе скажу. Продлить: /extend" if days else
+                "Срока нет. Пригласить на время: /invite и число дней, например /invite 30")
         await ev.respond(
-            f"Ссылка для одного человека, действует {INVITE_TTL // 86400} дней:\n"
-            f"https://t.me/{self.bot_name}?start={token}\n\n"
+            f"Ссылка для одного человека, открыть её надо за {INVITE_TTL // 86400} дней:\n"
+            f"https://t.me/{self.bot_name}?start={token}\n\n{term}\n\n"
             "Кто по ней придёт, будет получать кастинги из этих же чатов по своему профилю. "
             "Список чатов останется твоим: менять его можешь ты и те, кому ты разрешишь (/admin). "
             "Кто пришёл: /users",
@@ -1415,13 +1626,17 @@ class App:
         if not members:
             await ev.respond("\n\n".join(filter(None, ["Кроме тебя, никого. Пригласить: /invite", server])))
             return
-        lines = ["Кастинги получают, кроме тебя:"]
+        lines = ["Кого ты пригласил:"]
         for num, uid, name in members:
             notes = [] if self.profile_of(uid) else ["профиль ещё пустой"]
             if self.is_admin(uid):
                 notes.append("может менять список чатов")
+            if (until := self.store.member_until(uid)) is not None:
+                notes.append(f"до {_last_day(until)}" if self.store.is_member(uid)
+                             else f"срок вышел {_last_day(until)}, бот молчит")
             lines.append(f"{num}. {name}" + (" — " + ", ".join(notes) if notes else ""))
         lines += ["", f"Убрать: /kick и номер, например /kick {members[-1][0]}",
+                  f"Продлить: /extend, номер и число дней, например /extend {members[-1][0]} 30",
                   f"Разрешить или запретить менять список чатов: /admin и номер, например /admin {members[-1][0]}",
                   "Пригласить ещё: /invite"]
         if server:
@@ -1438,6 +1653,9 @@ class App:
             await ev.respond("Такого номера нет. Список: /users")
             return
         uid, name = row
+        if not self.store.is_member(uid):
+            await ev.respond(f"У {name} вышел срок. Сначала продли: /extend {arg} 30", parse_mode=None)
+            return
         if uid in self.cfg.admin_ids:
             await ev.respond(f"{name} может менять список чатов по настройке сервера, "
                              "отменить это может только админ сервера.", parse_mode=None)
@@ -1460,6 +1678,61 @@ class App:
         except Exception as e:
             log.info("telling %s about /admin: %r", uid, e)
 
+    async def cmd_extend(self, ev, arg: str) -> None:
+        """More time for an invited user, or no limit. Counted from the last
+        day they have, or from today if there's none left (or no limit yet)."""
+        m = re.fullmatch(r"(\d{1,9})\s+(.+)", arg)
+        forever = m is not None and m.group(2).strip().lower() == "навсегда"
+        days = _days(m.group(2)) if m else None
+        if days is None and not forever:
+            await ev.respond("Напиши /extend, номер из /users и число дней, например: /extend 1 30\n"
+                             "Снять срок совсем: /extend 1 навсегда")
+            return
+        row = next(((uid, name) for num, uid, name in self.store.members() if num == int(m.group(1))), None)
+        if row is None:
+            await ev.respond("Такого номера нет. Список: /users")
+            return
+        uid, name = row
+        if forever:
+            until, term = None, "без срока"
+        else:
+            now = time.time()
+            old = self.store.member_until(uid)
+            until = _end_of_day(old - 1 if old is not None and old > now else now, days)
+            term = f"до {_last_day(until)} включительно"
+        self.store.set_member_until(uid, until)
+        self.store.delete(f"expired:{uid}")
+        await self.set_menu(uid)
+        log.info("user %s extended: %s", uid, f"{days} days" if days else "for good")
+        await ev.respond(f"{name} получает кастинги {term}.", parse_mode=None)
+        try:
+            await self.bot.send_message(uid, f"Кастинги будут приходить {term}.", parse_mode=None)
+        except Exception as e:
+            log.info("telling %s about /extend: %r", uid, e)
+
+    def _drop_sending(self, uid: int) -> None:
+        """Messages to someone who no longer gets castings, still on their
+        way: they would hold their posts (give_up)."""
+        for k in [k for k in self.sending if k.endswith(f":{uid}") and k.startswith(("hit:", "unchecked:"))]:
+            del self.sending[k]
+
+    async def tell_expired(self) -> None:
+        """Someone's time ran out: the owner hears of it once, they don't.
+        They are cut off by is_member itself, not by this."""
+        for num, uid, name in self.store.members():
+            if self.store.is_member(uid) or self.store.get(f"expired:{uid}") is not None:
+                continue
+            until = self.store.member_until(uid)
+            self._drop_sending(uid)
+            if await self.tell(f"expired:{uid}:{until}",
+                               f"У {name} вышел срок, бот для него(неё) замолчал. Профиль сохранён.\n"
+                               f"Продлить на 30 дней: /extend {num} 30\nУбрать совсем: /kick {num}"):
+                # Not if /extend came while it was being sent.
+                if self.store.member_until(uid) == until:
+                    self.store.set(f"expired:{uid}", "1")
+                    await self.set_menu(uid)  # an admin's menu goes
+                    log.info("user %s: time ran out", uid)
+
     async def cmd_kick(self, ev, arg: str) -> None:
         if not re.fullmatch(r"\d{1,9}", arg):
             await ev.respond("Напиши /kick и номер из /users, например: /kick 1")
@@ -1470,13 +1743,14 @@ class App:
             return
         uid, name = row
         self.store.delete(f"profile:{uid}")
+        self.store.delete(f"answers:{uid}")
         self.store.delete(f"no_maybe:{uid}")
-        self.store.delete(f"anketa:{uid}")
+        for key in ("anketa", "form", "files", "adding"):
+            self.store.delete(f"{key}:{uid}")
         self.store.delete(f"admin:{uid}")
+        self.store.delete(f"expired:{uid}")
         await self.set_menu(uid)
-        # Messages to them still on their way would hold their posts (give_up).
-        for k in [k for k in self.sending if k.endswith(f":{uid}") and k.startswith(("hit:", "unchecked:"))]:
-            del self.sending[k]
+        self._drop_sending(uid)
         log.info("user %s (%s) removed", uid, arg)
         await ev.respond(f"{name} больше не получает кастинги.", parse_mode=None)
 
@@ -1487,17 +1761,19 @@ class App:
                              "Кастинги я тебе не присылаю.\n\n" + ADMIN_HELP, parse_mode=None)
             return
         if not self.profile_of(uid):
-            text = "Расскажи о себе, чтобы я знал, какие кастинги присылать.\n\n" + PROFILE_HOWTO
+            text = self._profile_howto()
         else:
             text = "Привет!"
-        text += "\n\n" + MEMBER_HELP
+        text += "\n\n" + self._help(MEMBER_HELP)
         if self.is_admin(uid):
             text += "\n\n" + ADMIN_HELP
-        await ev.respond(text, parse_mode=None)
+        await ev.respond(text, parse_mode=None, buttons=self._app_button() if self.web else None)
 
     async def cmd_member_status(self, ev, uid: int) -> None:
         lines = ["Профиль: есть" if self.profile_of(uid) else "Профиль: пусто, нужен /profile"]
         lines.append(MAYBE_STATE[self.wants_maybe(uid)])
+        if (until := self.store.member_until(uid)) is not None:
+            lines.append(f"Кастинги приходят до {_last_day(until)} включительно")
         lines.append(f"Чатов смотрю: {len(self.store.chats())}")
         if self.last_ok_poll and self.channels:
             lines.append(f"Все чаты проверены {_ago(time.time() - self.last_ok_poll)} назад")
@@ -1524,7 +1800,7 @@ class App:
             lines.append(f"Читаю чаты аккаунтом {await self.account()}")
         lines.append("Профиль: есть" if self.profile else "Профиль: пусто, нужен /profile")
         lines.append(MAYBE_STATE[self.wants_maybe(self.owner)])
-        if members := self.store.members():
+        if members := [u for _, u, _ in self.store.members() if self.store.is_member(u)]:
             lines.append(f"Ещё получают кастинги: {len(members)} (/users)")
         if not chats:
             lines.append("Чатов в списке нет, пришли ссылку на чат")
@@ -1974,6 +2250,7 @@ class App:
             self.wake.clear()
 
     async def poll_once(self) -> None:
+        await self.tell_expired()
         # Nothing to do before the first chat; /start says what's missing.
         if not (self.channels or self.store.chats() or self.store.invites()):
             # Nothing to read: no trouble either (he may have removed the
@@ -2411,12 +2688,13 @@ class App:
         asked for all profiles at once (time to the first message counts);
         the sends go one by one."""
         todo: list[tuple[int, str, list[str]]] = []
-        for uid, profile in self.audience():
+        day = post.date.astimezone(MSK).date() if post.date is not None else None
+        for uid, text in self.audience(day):
             keys = [self._seen_prefix(uid) + k for k in _keys(post)]
             if any(k in self.inflight or self.store.seen(k) for k in keys):
                 log.debug("seen, skipped: %s/%s for %s", post.peer, post.msg_ids[0], uid)
                 continue
-            todo.append((uid, profile, keys))
+            todo.append((uid, text, keys))
         if not todo:
             return
         held = [k for *_, keys in todo for k in keys]
@@ -2599,7 +2877,7 @@ class App:
 
     def _rows(self, peer: int, msg_id: int, miss: bool, marked: bool = False):
         """"📝 Заявка" under a casting, if there is an application bot, and
-        below it, a row apart, "👎 Мимо" (if miss: the filter sent it). The
+        below it, a row apart, "Не по профилю" (if miss: the filter sent it). The
         button says what a tap does, "miss:" or "unmiss:": a tap repeats
         nothing, whatever the table holds by then."""
         rows = []
@@ -2611,7 +2889,7 @@ class App:
         return rows or None
 
     async def on_miss_button(self, ev) -> None:
-        """"👎 Мимо" tapped: the post goes to the miss table; the marked
+        """"Не по профилю" tapped: the post goes to the miss table; the marked
         button takes it back. Only a note for whoever tunes the filter:
         nothing the bot does depends on it, so a slip of the finger costs
         nothing."""

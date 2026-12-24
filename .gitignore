@@ -8,3 +8,5 @@ state/
 *.session-journal
 .env
 .claude/
+.wrangler/
+node_modules/

@@ -27,6 +27,7 @@
               ps.telethon
               ps.openai
               ps.anthropic
+              ps.aiohttp
             ]))
           ];
         };

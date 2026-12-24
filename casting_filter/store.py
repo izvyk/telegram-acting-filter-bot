@@ -21,11 +21,14 @@ create table if not exists chat (
 );
 -- People the owner invited (/invite): each gets castings by a profile of
 -- their own. num is what /users shows and /kick takes, never given again.
+-- until: when their time runs out (null: never); the row and the profile
+-- stay after it, for /extend.
 create table if not exists member (
     num integer primary key autoincrement,
     uid integer not null unique,
     name text not null,
-    added_at integer not null
+    added_at integer not null,
+    until integer
 );
 -- Castings sent lately, per person: a later post of the same one isn't
 -- sent again (or replaces it, if better). msg_id: the bot's message.
@@ -36,7 +39,7 @@ create table if not exists hit (
     text text not null,
     primary key (uid, msg_id)
 );
--- Posts a person marked "👎 Мимо": the filter's mistakes, to look at by
+-- Posts a person marked "Не по профилю": the filter's mistakes, to look at by
 -- hand (never pruned: a few rows a day). Nothing reads them back; text:
 -- the message as sent (with the "🤔" mark for a maybe), profile: theirs
 -- when they tapped.
@@ -71,6 +74,8 @@ class Store:
         # Verdicts per person (0: the owner); older rows were all his.
         if "uid" not in {r[1] for r in self.db.execute("pragma table_info(verdict)")}:
             self.db.execute("alter table verdict add column uid integer not null default 0")
+        if "until" not in {r[1] for r in self.db.execute("pragma table_info(member)")}:
+            self.db.execute("alter table member add column until integer")
         # The photos sent apart from a hit's message (space-separated ids).
         if "media" not in {r[1] for r in self.db.execute("pragma table_info(hit)")}:
             self.db.execute("alter table hit add column media text not null default ''")
@@ -155,16 +160,29 @@ class Store:
     # Invited users
 
     def members(self) -> list[tuple[int, int, str]]:
-        """(num, uid, name) of every invited user, in the order they came."""
+        """(num, uid, name) of every invited user, in the order they came;
+        also those whose time ran out."""
         return self.db.execute("select num, uid, name from member order by num").fetchall()
 
     def is_member(self, uid: int) -> bool:
-        return self.db.execute("select 1 from member where uid = ?", (uid,)).fetchone() is not None
+        """Invited, and their time hasn't run out."""
+        return self.db.execute("select 1 from member where uid = ? and (until is null or until > ?)",
+                               (uid, time.time())).fetchone() is not None
 
-    def add_member(self, uid: int, name: str) -> int:
+    def member_until(self, uid: int) -> int | None:
+        """When an invited user's time runs out (or ran out); None: never."""
+        row = self.db.execute("select until from member where uid = ?", (uid,)).fetchone()
+        return row[0] if row else None
+
+    def set_member_until(self, uid: int, until: int | None) -> None:
+        self._write("update member set until = ? where uid = ?", (until, uid))
+
+    def add_member(self, uid: int, name: str, until: int | None = None) -> int:
+        # Already there: their time ran out, and they came by a new link.
         self._write(
-            "insert into member (uid, name, added_at) values (?, ?, ?) on conflict (uid) do nothing",
-            (uid, name, int(time.time())),
+            "insert into member (uid, name, added_at, until) values (?, ?, ?, ?) "
+            "on conflict (uid) do update set name = excluded.name, until = excluded.until",
+            (uid, name, int(time.time()), until),
         )
         return self.db.execute("select num from member where uid = ?", (uid,)).fetchone()[0]
 

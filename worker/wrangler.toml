@@ -1,0 +1,13 @@
+# Deployed by hand, see "Mini App" in the README: the hostname and the bot's
+# id are given on the command line and stay out of this public repo.
+name = "casting-profile"
+main = "src/index.js"
+compatibility_date = "2026-12-01"
+workers_dev = false
+preview_urls = false
+
+# The page. Any other path gets to the Worker.
+[assets]
+directory = "public"
+binding = "ASSETS"
+not_found_handling = "none"

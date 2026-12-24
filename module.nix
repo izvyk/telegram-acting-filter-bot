@@ -87,6 +87,18 @@ in
       '';
     };
 
+    webappUrl = lib.mkOption {
+      type = with lib.types; nullOr str;
+      default = null;
+      example = "https://casting.example.org";
+      description = ''
+        Public address of the Mini App for the profile (worker/ in the
+        source). The bot then answers its requests on the unix socket
+        /run/casting-filter/web.sock: point the tunnel's ingress for that
+        hostname at it. null: no Mini App.
+      '';
+    };
+
     settings = lib.mkOption {
       type = with lib.types; attrsOf str;
       default = { };
@@ -128,6 +140,10 @@ in
       startLimitIntervalSec = 0;
       environment = cfg.settings // {
         PYTHONUNBUFFERED = "1";
+      }
+      // lib.optionalAttrs (cfg.webappUrl != null) {
+        WEBAPP_URL = cfg.webappUrl;
+        WEBAPP_SOCKET = "/run/casting-filter/web.sock";
       };
 
       serviceConfig = {
@@ -142,6 +158,9 @@ in
         DynamicUser = true;
         StateDirectory = "casting-filter";
         StateDirectoryMode = "0700";
+        # The Mini App's socket: the tunnel's user must get to it.
+        RuntimeDirectory = lib.mkIf (cfg.webappUrl != null) "casting-filter";
+        RuntimeDirectoryMode = "0755";
         WorkingDirectory = "%S/casting-filter";
         UMask = "0077";
 

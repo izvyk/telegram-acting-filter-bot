@@ -84,6 +84,10 @@ class Config:
     # too, with /admin). They get no castings unless invited.
     admin_ids: frozenset[int] = frozenset()
     decision_path: str = "/decisions"
+    # The Mini App (worker/): its public https address, and the unix socket
+    # its requests come to (web.py). Empty: profiles are texts in the chat.
+    webapp_url: str = ""
+    webapp_socket: str = ""
 
     @classmethod
     def from_env(cls) -> "Config":
@@ -130,5 +134,7 @@ class Config:
             apply_llm_model=apply_model,
             state_dir=Path(state),
             admin_ids=frozenset(int(x) for x in os.environ.get("ADMIN_IDS", "").replace(",", " ").split()),
+            webapp_url=os.environ.get("WEBAPP_URL", "").strip().rstrip("/"),
+            webapp_socket=os.environ.get("WEBAPP_SOCKET", "").strip(),
             decision_path="/" + os.environ.get("DECISION_PATH", "/decisions").strip().strip("/"),
         )

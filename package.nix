@@ -19,6 +19,7 @@ python3Packages.buildPythonApplication {
     telethon
     openai
     anthropic
+    aiohttp
   ];
 
   pythonImportsCheck = [ "casting_filter.app" ];
