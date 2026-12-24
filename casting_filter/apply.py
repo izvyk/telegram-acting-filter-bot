@@ -65,7 +65,11 @@ ALBUM_COLLECT = 2  # s; the parts of a forwarded album arrive one by one
 ALBUM_SPAN = 10  # messages around a post searched for the rest of its album
 READ_TIMEOUT = 60  # s; reading a post through the reader account
 DRAFT_TIMEOUT = 180  # s; a model thinking hard over a long post
+DAY_LIMIT = 30  # replies per person a day: each costs money
+AT_ONCE, AT_ONCE_EACH = 3, 2  # replies being written, in all and per person
 CHUNK = 3800  # chars per message: Telegram takes 4096
+
+LIMIT_TEXT = f"Больше {DAY_LIMIT} заявок в день я не пишу. Завтра продолжим."
 
 MARKS = {"check": "⚠️", "unknown": "❓", "self": "❓"}
 
@@ -245,6 +249,8 @@ class ApplyBot:
         self.name: str | None = None  # the bot's @username, once started
         self.albums: dict[int, list] = {}  # grouped_id -> the parts arrived so far
         self.busy: set[tuple] = set()  # (uid, peer, msg_id) being written from a button
+        self.slots = asyncio.Semaphore(AT_ONCE)
+        self.turns: dict[int, asyncio.Semaphore] = {}  # per person, taken before a slot
 
     @property
     def shown(self) -> str:
@@ -426,14 +432,29 @@ class ApplyBot:
 
     # Writing the reply
 
+    def _over_limit(self, uid: int) -> bool:
+        """Counts one more reply for today (Moscow); whether that's too many."""
+        today = str(int(time.time() + 3 * 3600) // 86400)
+        day, _, n = (self.app.store.get(f"replies:{uid}") or "").partition(" ")
+        n = int(n) + 1 if day == today else 1
+        if n > DAY_LIMIT:
+            log.warning("application bot: %s is over %d replies today", uid, DAY_LIMIT)
+            return True
+        self.app.store.set(f"replies:{uid}", f"{today} {n}")
+        return False
+
     async def answer(self, uid: int, msgs: list) -> None:
         """A casting someone forwarded or pasted: the reply, in this chat."""
         if not self.anketa(uid):
             await self.send(uid, self.howto(), parse_mode=None, buttons=self.form_button())
             return
+        if self._over_limit(uid):
+            await self.send(uid, LIMIT_TEXT, parse_mode=None)
+            return
         note = await self.send(uid, "✍️ Пишу заявку…")
         try:
-            await self.write(uid, await self.source(msgs), note)
+            async with self.turns.setdefault(uid, asyncio.Semaphore(AT_ONCE_EACH)), self.slots:
+                await self.write(uid, await self.source(msgs), note)
         except Exception as e:
             await self.failed(uid, note, e)
 
@@ -456,7 +477,10 @@ class ApplyBot:
                 await self.send(uid, self.howto() + "\n\nПотом снова нажми «📝 Заявка».",
                                 parse_mode=None, buttons=self.form_button())
                 return None
-            note = await asyncio.wait_for(self.send(uid, "✍️ Пишу заявку…"), READ_TIMEOUT)
+            over = self._over_limit(uid)
+            note = await asyncio.wait_for(self.send(uid, LIMIT_TEXT if over else "✍️ Пишу заявку…"), READ_TIMEOUT)
+            if over:
+                return None
         except (errors.FloodWaitError, ConnectionError, OSError, asyncio.TimeoutError) as e:
             log.info("application bot can't write to %s now: %s", uid, type(e).__name__)
             return "down"
@@ -466,9 +490,10 @@ class ApplyBot:
             log.info("application bot can't write to %s: %s", uid, type(e).__name__)
             return "start"
         try:
-            got = await self.read(peer, None, msg_id)
-            src = got or Source(failed="Не смог открыть этот пост. Перешли его мне сам.")
-            await self.write(uid, src, note)
+            async with self.turns.setdefault(uid, asyncio.Semaphore(AT_ONCE_EACH)), self.slots:
+                got = await self.read(peer, None, msg_id)
+                src = got or Source(failed="Не смог открыть этот пост. Перешли его мне сам.")
+                await self.write(uid, src, note)
         except Exception as e:
             await self.failed(uid, note, e)
         return None

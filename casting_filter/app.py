@@ -186,6 +186,7 @@ HELP = """\
 /users — кого ты пригласил; /kick и номер — убрать
 /extend, номер из /users и число дней — продлить
 /admin и номер из /users — разрешить или запретить ему менять список чатов
+/news и текст — написать всем, кого ты пригласил
 Ссылка на чат, пост или папку — смотреть эти чаты"""
 
 ADMIN_HELP = """\
@@ -785,9 +786,18 @@ class App:
         # not asked of the model again.
         self.verdicts: dict[tuple[int, int, int], object] = {}
 
+    profile_woke = 0.0  # when a changed profile last started a poll
+
     @property
     def owner(self) -> int:
         return self.cfg.owner_id
+
+    def _wake_for_profile(self) -> None:
+        """A poll right away, but not one after another: each reads all the
+        chats, and Telegram would make the reader account wait."""
+        if time.time() - self.profile_woke > 120:
+            self.profile_woke = time.time()
+            self.wake.set()
 
     @property
     def profile(self) -> str | None:
@@ -888,7 +898,7 @@ class App:
             if start is True and answers.get("sex") and answers.get("age"):
                 if not answers.get("started"):
                     log.info("user %s: castings by the Mini App's profile from now on", uid)
-                    self.wake.set()
+                    self._wake_for_profile()
                 answers["started"] = True
             else:
                 bad.append("started")
@@ -900,7 +910,10 @@ class App:
         elif maybe is not None:
             bad.append("maybe")
         if bad:
-            log.warning("Mini App: refused from %s: %r", uid, bad[:20])  # %r: a key may have line breaks
+            # Keys that look like ours only: the rest is the sender's own text,
+            # and casting-filter's log is read by scripts.
+            ours = [b for b in bad if re.fullmatch(r"[a-z_]{1,12}(\.[a-z0-9_-]{1,12})?", b)]
+            log.warning("Mini App: refused from %s: %s, %d unknown", uid, ", ".join(ours[:20]) or "-", len(bad) - len(ours))
         return bad
 
     def _app_button(self, text: str = "Открыть профиль", screen: str = ""):
@@ -1438,6 +1451,8 @@ class App:
                 changed = await self.cmd_add(ev, arg)
             elif cmd in ("", "/add") and lists and LINK.search(f"{text} {urls}"):
                 changed = await self.cmd_links(ev, f"{text} {urls}")
+            elif cmd == "/news" and (uid == self.owner or uid in self.cfg.admin_ids):
+                await self.cmd_news(ev, arg, uid)
             elif uid != self.owner:
                 if cmd == "/status" and member:
                     await self.cmd_member_status(ev, uid)
@@ -1554,7 +1569,7 @@ class App:
         self.store.set(self._own_key("profile", uid), arg)
         if answers.pop("started", None):  # the Mini App is off now: the text counts again
             self.store.set(self._own_key("answers", uid), json.dumps(answers, ensure_ascii=False))
-        self.wake.set()
+        self._wake_for_profile()
         await ev.respond("Профиль сохранён. Новые посты буду проверять по нему.")
 
     async def cmd_maybe(self, ev, uid: int) -> None:
@@ -1581,10 +1596,14 @@ class App:
             self.store.delete(f"invite_link:{token}")
             await ev.respond("Это приглашение устарело. Попроси новое.")
             return True
-        name = await _who(ev)
+        self.store.delete(f"invite_link:{token}")  # one person per link: before any await
+        try:
+            name = await _who(ev)
+        except Exception:
+            self.store.set(f"invite_link:{token}", sent)
+            raise
         until = _end_of_day(time.time(), int(days)) if days else None
         num = self.store.add_member(ev.sender_id, name, until)
-        self.store.delete(f"invite_link:{token}")  # one person per link
         self.store.delete(f"expired:{ev.sender_id}")
         await self.set_menu(ev.sender_id)  # an admin's menu gets the member's commands
         log.info("user %s joined as %d%s", ev.sender_id, num, f" for {days} days" if days else "")
@@ -1737,6 +1756,28 @@ class App:
                     await self.set_menu(uid)  # an admin's menu goes
                     log.info("user %s: time ran out", uid)
 
+    async def cmd_news(self, ev, arg: str, uid: int) -> None:
+        """A message to everyone who gets castings, from the owner or an
+        admin set on the server; not to whoever wrote it."""
+        if not arg:
+            await ev.respond("Напиши /news и дальше текст: я сразу отправлю его всем, кто получает кастинги.")
+            return
+        people = [(self.owner, "владельцу")] + [(u, name) for _, u, name in self.store.members() if self.store.is_member(u)]
+        sent, failed = 0, []
+        for to, name in people:
+            if to == uid:
+                continue
+            try:
+                await self.bot.send_message(to, arg, parse_mode=None, link_preview=False)
+                sent += 1
+            except Exception as e:  # e.g. blocked the bot
+                log.info("news for %s: %r", to, e)
+                failed.append(name)
+        text = f"Отправил, получателей: {sent}."
+        if failed:
+            text += " Не дошло: " + ", ".join(failed) + "."
+        await ev.respond(text, parse_mode=None)
+
     async def cmd_kick(self, ev, arg: str) -> None:
         if not re.fullmatch(r"\d{1,9}", arg):
             await ev.respond("Напиши /kick и номер из /users, например: /kick 1")
@@ -1749,8 +1790,9 @@ class App:
         self.store.delete(f"profile:{uid}")
         self.store.delete(f"answers:{uid}")
         self.store.delete(f"no_maybe:{uid}")
-        for key in ("anketa", "form", "files", "adding"):
+        for key in ("anketa", "form", "files", "adding", "replies"):
             self.store.delete(f"{key}:{uid}")
+        self.store.forget(uid)
         self.store.delete(f"admin:{uid}")
         self.store.delete(f"expired:{uid}")
         await self.set_menu(uid)

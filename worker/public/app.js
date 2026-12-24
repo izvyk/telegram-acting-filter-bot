@@ -54,6 +54,7 @@ const tg=window.Telegram?.WebApp;
 // P: the answers. T: the text the filter reads, from the bot.
 let P=null,T="",FT="",BOT=null;  // FT: the text the application bot writes from; BOT: its @name
 const NESTED=["off","cond","days","form","files"];
+const WHO=(tg?.initDataUnsafe?.user?.first_name??"").slice(0,40);
 const TAG="queue:"+(tg?.initDataUnsafe?.user?.id??"");
 // What isn't saved yet, as one change; sent: the part on its way. Kept on the
 // phone too, for when it closes meanwhile.
@@ -286,7 +287,8 @@ function paintSearch(){const on=!!q.trim();$("rest").hidden=on;$("found").hidden
     :`<p class="mute">Такой настройки нет. Особые пожелания можно написать в «Своими словами».</p>`}
 
 const V={
- home:()=>head("Мой профиль",P.started?"Кастинги приходят по этому профилю.":P.old&&P.sex?"Здесь твой прежний профиль. Проверь его и включи.":P.old?"Кастинги пока приходят по прежнему тексту. Ответь на то, что для тебя важно, и включи этот профиль.":"Ответь на то, что для тебя важно. Пустое бот не учитывает.")+
+ // Whose it is: a link made by someone else would open theirs.
+ home:()=>head(WHO?`Профиль: ${esc(WHO)}`:"Мой профиль",P.started?"Кастинги приходят по этому профилю.":P.old&&P.sex?"Здесь твой прежний профиль. Проверь его и включи.":P.old?"Кастинги пока приходят по прежнему тексту. Ответь на то, что для тебя важно, и включи этот профиль.":"Ответь на то, что для тебя важно. Пустое бот не учитывает.")+
   `<input class="in" id="find" type="search" enterkeyhint="search" autocomplete="off" placeholder="Поиск по настройкам" aria-label="Поиск по настройкам" value="${esc(q)}"><div id="found" hidden></div><div id="rest">
   <div class="list">${Object.keys(TITLE).map(k=>link(k,TITLE[k],BRIEF[k]())).join("")}</div>
   ${P.form?`<div class="grp"><div class="list">${link("form","Анкета для заявок",(([a,b])=>a?`Заполнено ${a} из ${b}`:"Не заполнена")(fdone()))}</div><p class="mute">Из неё второй бот пишет отклики. На то, какие кастинги приходят, она не влияет.</p></div>`:""}

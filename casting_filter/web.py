@@ -51,6 +51,7 @@ class Web:
         self.app = app  # the App (app.py)
         self.path = path
         self.runner: web.AppRunner | None = None
+        self.refused: dict[int, float] = {}  # who isn't invited -> when it was logged
 
     async def start(self) -> None:
         server = web.Application(client_max_size=MAX_BODY)
@@ -75,7 +76,12 @@ class Web:
         if uid is None:
             raise web.HTTPUnauthorized()
         if not self.app.has_access(uid):
-            log.info("Mini App: opened by %s, who is neither the owner nor invited", uid)
+            now = time.time()
+            if now - self.refused.get(uid, 0) > 3600:  # not a line per request
+                if len(self.refused) > 1000:
+                    self.refused.clear()
+                self.refused[uid] = now
+                log.info("Mini App: opened by %s, who is neither the owner nor invited", uid)
             raise web.HTTPForbidden()
         return uid
 

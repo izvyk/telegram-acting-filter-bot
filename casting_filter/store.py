@@ -40,7 +40,7 @@ create table if not exists hit (
     primary key (uid, msg_id)
 );
 -- Posts a person marked "Не по профилю": the filter's mistakes, to look at by
--- hand (never pruned: a few rows a day). Nothing reads them back; text:
+-- hand (the last MISSES of each person: a few rows a day). Nothing reads them back; text:
 -- the message as sent (with the "🤔" mark for a maybe), profile: theirs
 -- when they tapped.
 create table if not exists miss (
@@ -61,6 +61,7 @@ create table if not exists invite (
 """
 
 KEEP = 30 * 86400  # s
+MISSES = 500  # per person
 
 
 class Store:
@@ -259,6 +260,11 @@ class Store:
     def remove_hit(self, uid: int, msg_id: int) -> None:
         self._write("delete from hit where uid = ? and msg_id = ?", (uid, msg_id))
 
+    def forget(self, uid: int) -> None:
+        """What was sent to someone removed, and what they marked."""
+        self._write("delete from hit where uid = ?", (uid,))
+        self._write("delete from miss where uid = ?", (uid,))
+
     # Posts marked as misses
 
     def is_miss(self, uid: int, peer: int, msg_id: int) -> bool:
@@ -268,6 +274,8 @@ class Store:
     def add_miss(self, uid: int, peer: int, msg_id: int, text: str, profile: str) -> None:
         self._write("insert or replace into miss (uid, peer, msg_id, ts, text, profile) values (?, ?, ?, ?, ?, ?)",
                     (uid, peer, msg_id, int(time.time()), text, profile))
+        self._write("delete from miss where uid = ? and rowid not in "
+                    "(select rowid from miss where uid = ? order by ts desc, rowid desc limit ?)", (uid, uid, MISSES))
 
     def remove_miss(self, uid: int, peer: int, msg_id: int) -> None:
         self._write("delete from miss where uid = ? and peer = ? and msg_id = ?", (uid, peer, msg_id))

@@ -10,18 +10,20 @@ const publicKey = () =>
   (key ??= crypto.subtle.importKey("raw", Uint8Array.from(TELEGRAM_KEY.match(/../g), (h) => parseInt(h, 16)),
     { name: "Ed25519" }, false, ["verify"]));
 
+// The id of the person it's about, null if it isn't signed.
 export async function signed(initData, botId, now) {
-  if (!initData || initData.length > MAX_INIT_DATA) return false;
+  if (!initData || initData.length > MAX_INIT_DATA) return null;
   const fields = [...new URLSearchParams(initData)];
   const get = (name) => fields.find(([k]) => k === name)?.[1];
   const age = now - Number(get("auth_date"));
-  if (!(age >= -300 && age <= MAX_AGE)) return false;
+  if (!(age >= -300 && age <= MAX_AGE)) return null;
   const lines = fields.filter(([k]) => k !== "hash" && k !== "signature").map(([k, v]) => `${k}=${v}`).sort();
   try {
     const signature = Uint8Array.from(atob(get("signature").replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-    return await crypto.subtle.verify({ name: "Ed25519" }, await publicKey(), signature,
+    const good = await crypto.subtle.verify({ name: "Ed25519" }, await publicKey(), signature,
       new TextEncoder().encode([`${botId}:WebAppData`, ...lines].join("\n")));
+    return good ? String(JSON.parse(get("user")).id) : null;
   } catch {
-    return false; // no signature, or not base64
+    return null; // no signature or user, or not base64
   }
 }
