@@ -24,7 +24,9 @@
       return main.append(again);
     }
     document.head.append(Object.assign(document.createElement("style"), { textContent: css }));
-    const url = URL.createObjectURL(new Blob([js], { type: "text/javascript" }));
+    // In a function: Telegram for iOS declares globals of its own (var head, css,
+    // style), and a const of the same name in app.js is a SyntaxError there.
+    const url = URL.createObjectURL(new Blob(["(() => {\n", js, "\n})();"], { type: "text/javascript" }));
     document.body.append(Object.assign(document.createElement("script"), { src: url }));
   };
   open();
