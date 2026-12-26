@@ -46,14 +46,14 @@ const FILES=[["video","Видеовизитка"],["profile","Фото в про
 /* ---------- the answers, and saving them ---------- */
 const olderOk=p=>p.older&&p.play&&p.play[0]<p.older&&p.older<=p.play[1];
 const hourOk=p=>!(p.shift&&p.hour)||p.hour*12>=p.shift;
-function groups(p,day){const g=new Map();for(const d of Object.keys(p.days).sort())if(d>=day){const k=JSON.stringify(p.days[d]);g.set(k,[...(g.get(k)||[]),d])}
-  return [...g].map(([k,ds])=>[JSON.parse(k),ds])}
+function groups(p,day){const g=new Map();for(const d of Object.keys(p.days).sort())if(d>=day){const k=JSON.stringify([p.days[d],!!p.onl[d]]);g.set(k,[...(g.get(k)||[]),d])}
+  return [...g].map(([k,ds])=>[...JSON.parse(k),ds])}
 
 
 const tg=window.Telegram?.WebApp;
 // P: the answers. T: the text the filter reads, from the bot.
 let P=null,T="",FT="",BOT=null;  // FT: the text the application bot writes from; BOT: its @name
-const NESTED=["off","cond","days","form","files"];
+const NESTED=["off","cond","days","onl","form","files"];
 const WHO=(tg?.initDataUnsafe?.user?.first_name??"").slice(0,40);
 const TAG="queue:"+(tg?.initDataUnsafe?.user?.id??"");
 // What isn't saved yet, as one change; sent: the part on its way. Kept on the
@@ -100,12 +100,16 @@ async function load(){app.innerHTML=`<p class="mute">Загружаю профи
   if(!s)return closed(r?.status);
   had=held(s);queue={};seen={};let old=null,lost=false;try{old=JSON.parse(localStorage.getItem(TAG))}catch{}
   each(old?.q,(p,v,k,i)=>{if(k!="files"&&!old.seen?.[p]?.includes(had[p]??"")){if(norm1(v)!=(had[p]??""))lost=true;return}
-    queue=merge(queue,{[k]:i===undefined?v:{[i]:v}});if(k!="files")seen[p]=old.seen[p]});keep();
-  const a=s.answers;P={...a,started:s.started,old:s.old,maybe:s.maybe,off:new Set(Object.keys(a.off||{})),cond:a.cond||{},days:a.days||{},form:s.form,files:s.files||{}};T=s.text;FT=s.form_text;BOT=s.bot;
+    queue=merge(queue,{[k]:i===undefined?v:{[i]:v}});if(k!="files")seen[p]=old.seen[p]});
+  // A day's online switch goes with its mark: not without the one it was set with.
+  for(const d in queue.onl||{})if(d in(old.q.days||{})&&!(d in(queue.days||{}))){delete queue.onl[d];delete seen["onl."+d];lost=true}
+  if(queue.onl&&!Object.keys(queue.onl).length)delete queue.onl;keep();
+  const a=s.answers;P={...a,started:s.started,old:s.old,maybe:s.maybe,off:new Set(Object.keys(a.off||{})),cond:a.cond||{},days:a.days||{},onl:a.onl||{},form:s.form,files:s.files||{}};T=s.text;FT=s.form_text;BOT=s.bot;
   // On top of the bot's answers, those that didn't get to it last time.
   for(const k in queue){const q=queue[k];if(k=="form"&&!P.form)continue;if(k=="files"){for(const i in q)dropFiles(i,q[i]);continue}if(k=="off")for(const i in q)q[i]?P.off.add(i):P.off.delete(i);
     else if(NESTED.includes(k))for(const i in q)q[i]?P[k][i]=q[i]:delete P[k][i];
     else if(q===null)delete P[k];else P[k]=q}
+  for(const d in P.onl)if(!P.days[d]||P.days[d][0]=="pay")delete P.onl[d];
   const want=new URLSearchParams(location.search).get("s");
   if(!P.started&&!P.old&&!P.sex&&!["dates","form"].includes(want)){tour=true;show("me")}else show(want||"home");
   if(waiting())flush();else if(lost)status("Старые правки не сохранил: ответы уже меняли")}
@@ -120,7 +124,7 @@ const one=(k,title,L,o={})=>`<fieldset id="fs-${k}" ${o.dis?"disabled":""}><lege
 const gone=(k,title,L,def="")=>{const v=P.form[k]||def;return `<fieldset id="fs-${k}"><legend class="lab" style="margin-bottom:8px">${title}</legend><div class="opts">${(def?"":opt("form."+k,"","Не указано",!v))+L.map(x=>opt("form."+k,x[0],x[1],v==x[0])).join("")}</div></fieldset>`};
 const many=(k,title,L)=>`<fieldset><legend class="lab" style="margin-bottom:8px">${title} <span class="mute" style="font-weight:400">можно несколько</span></legend><div class="opts">${L.map(x=>opt(k,x[0],x[1],(P[k]||[]).includes(x[0]),1)).join("")}</div></fieldset>`;
 const inp=(k,label,val,o={})=>`<div class="fld"><label class="lab" for="f-${k}">${label}</label><input class="in" id="f-${k}" data-f="${k}" ${o.num?'inputmode="numeric"':""} ${o.max?`maxlength="${o.max}"`:""} ${o.type?`type="${o.type}"`:""} autocomplete="off" value="${esc(val)}" aria-describedby="h-${o.h||k}">${o.h?"":`<p class="hint" id="h-${k}"></p>`}</div>`;
-const sw=(id,label,on)=>`<span class="sw"><input type="checkbox" role="switch" id="${id}" aria-label="${label}" ${on?"checked":""}><span class="face"></span></span>`;
+const sw=(id,label,on,dis)=>`<span class="sw"><input type="checkbox" role="switch" id="${id}" aria-label="${label}" ${on?"checked":""} ${dis?"disabled":""}><span class="face"></span></span>`;
 const head=(t,sub)=>`<h1 id="h" tabindex="-1">${t}</h1>${sub?`<p class="mute">${sub}</p>`:""}`;
 
 /* ---------- text fields: parse gives {v} or {e} ---------- */
@@ -224,17 +228,20 @@ function paintCal(){const s=first(),e=add(s,34);$("span").textContent=`${full(s)
   const L=[...sel].sort(),d=L[0];
   $("say").textContent=msg||(from?`Начало: ${full(d)}. Теперь нажми последний день.`:!has?(mode=="days"?"Выбери дни, потом нажми, что с ними.":"Нажми первый день периода."):
     L.length==1?`${full(d)}, ${WD[dow(d)]}`+(P.days[d]?": "+markText(P.days[d])+".":". Отметки нет."):`${plural(L.length,"Выбран","Выбрано","Выбрано")} ${days(L.length)}: ${runs(L).slice(0,3).join(", ")}${runs(L).length>3?"...":""}`);
-  const g=groups(P,today);$("marks").innerHTML=g.length?`<div class="list">${g.map(([m,ds],i)=>`<div class="row"><button class="name" id="g-${i}" data-g="${ds.join()}"><b>${cap(esc(markText(m)))}</b><small style="white-space:normal">${runs(ds).join(", ")}</small></button></div>`).join("")}</div>`:`<p class="mute">Отметок нет: бот считает, что ты можешь в любой день.</p>`}
-function mark(m){const L=[...sel];undo=L.map(d=>[d,P.days[d]]);for(const d of L)setDay(d,m);
+  const g=groups(P,today);$("marks").innerHTML=g.length?`<div class="list">${g.map(([m,on,ds],i)=>`<div class="row"><button class="name" id="g-${i}" data-g="${ds.join()}"><b>${cap(esc(markText(m)))}</b><small style="white-space:normal">${runs(ds).join(", ")}</small></button></div>${m[0]=="pay"?"":`<div class="row"><span class="name"><small>Онлайн-работу всё равно присылать</small></span>${sw("w-"+i,"Онлайн-работу всё равно присылать: "+esc(markText(m))+", "+runs(ds).join(", "),on||P.online,P.online)}</div>`}`).join("")}</div>`:`<p class="mute">Отметок нет: бот считает, что ты можешь в любой день.</p>`}
+function mark(m){const L=[...sel];undo=L.map(d=>[d,P.days[d],P.onl[d]]);for(const d of L)setDay(d,m);
   msg=cap(runs(L).slice(0,3).join(", "))+(runs(L).length>3?"...":"")+": "+(m?markText(m):"отметка снята")+".";sel.clear();from=null}
-function setDay(d,m){m?P.days[d]=m:delete P.days[d];put("days",m||null,d)}
+function setDay(d,m){m?P.days[d]=m:delete P.days[d];put("days",m||null,d);if(!m||m[0]=="pay")setOnl(d,false)}
+// Online work in spite of the day's mark.
+function setOnl(d,on){if(!!on==!!P.onl[d])return;on?P.onl[d]=true:delete P.onl[d];put("onl",on||null,d)}
 function act(a){msg="";
-  if(a=="undo"){if(undo){for(const[d,m]of undo)setDay(d,m);undo=null;msg="Вернул как было."}}
+  if(a=="undo"){if(undo){for(const[d,m,on]of undo){setDay(d,m);setOnl(d,on)}undo=null;msg="Вернул как было."}}
   else if(!sel.size)msg="Сначала выбери дни в календаре.";
   else if(a=="clear"){if([...sel].some(d=>P.days[d]))mark(null);else msg="На выбранных днях отметок нет."}
   else if(a=="busy"||a=="short")mark([a]);
   else return go(a=="hours"?"hours":"sum");
   paintCal()}
+const onlText=()=>P.online?"Присылать":"По отметкам";
 const same=t=>{const L=[...sel].map(d=>JSON.stringify(P.days[d]||0));const m=L.length&&L.every(x=>x==L[0])?JSON.parse(L[0]):0;return m&&m[0]==t?m:[t,"",""]};
 
 /* ---------- screens ---------- */
@@ -273,7 +280,7 @@ function index(){const I=[],add=(t,s,id,w="")=>I.push({t,s,id,w:norm(t+" "+w)});
     for(const x of L)add(`${t}: ${x[1]}`,s,`o-${k}-${x[0]}`),I.at(-1).w=norm(x[1]+" "+(k=="feat"||k=="hair"?x.slice(2).join(" "):""))}
   for(const[id,t,w]of ALLK)I.push({kind:id,t,w:norm(t+" "+w+" "+(SYN[id]||""))});
   I.push({kind:"free",t:"Бесплатная работа",w:norm("Бесплатная работа "+SYN.free)});
-  add("Сомнительные кастинги","home","maybe");
+  add("Сомнительные кастинги","home","maybe");add("Онлайн-работа в любое время","dates","online","удалённо удалёнка дистанционно из дома видеосвязь");
   if(P.form){for(const s in FTITLE)add(FTITLE[s],s,"",s=="ffile"?"фотографии анфас профиль видеовизитка":"");
     for(const s in FKEYS)for(const k of FKEYS[s])if(k!="other")add(k=="tax"?"Самозанятость или ИП":G[k].t,s,k=="tax"?"fs-tax":"f-"+k,{name:"фио",inst:"instagram",vk:"вк",tg:"телеграм тг",mail:"email яндекс",mail2:"email gmail гугл google",edu:"институт мастерская курсы",video:"яндекс диск",photo:"яндекс диск",video2:"гугл google диск",photo2:"гугл google диск"}[k]);
     add("Какой телефон писать в заявке","fcon","fs-first","номер приоритет агент")}
@@ -328,7 +335,8 @@ const V={
  dates:()=>head(TITLE.dates)+`<div class="grp"><div class="opts" role="radiogroup" aria-label="Как выбирать дни">${opt("mode","days","По одному",mode=="days")+opt("mode","period","Период",mode=="period")}</div>
   <div class="nav"><button id="pv" data-pg="-1" aria-label="Предыдущие 5 недель">‹</button><span id="span"></span><button id="nx" data-pg="1" aria-label="Следующие 5 недель">›</button></div>
   <div class="cal" id="cal">${WD.map(w=>`<div class="wd">${w}</div>`).join("")}${Array.from({length:35},(_,i)=>`<button class="day" id="c-${i}"><b></b><small></small></button>`).join("")}</div></div>
-  <div class="grp"><h2>Отмечено</h2><div id="marks"></div></div><p class="mute">Дела каждую неделю в одно время? Напиши о них в «Своими словами».</p>`,
+  <div class="grp"><h2>Отмечено</h2><div id="marks"></div></div>
+  <div class="grp"><div class="list"><div class="row"><span class="name"><b>Онлайн-работа в любое время</b><small id="onl">${onlText()}</small></span>${sw("online","Присылать онлайн-работу в любое время",P.online)}</div></div><p class="mute">Если включить, работа из дома или по видеосвязи придёт и тогда, когда ты не можешь. Если выключить, решает переключатель у каждой отметки.</p></div><p class="mute">Дела каждую неделю в одно время? Напиши о них в «Своими словами».</p>`,
  hours:()=>{const m=same("hours");return head("Не могу в часы",`Дни: ${runs(sel).join(", ")}`)+`<div class="fld"><div class="two"><label class="fld"><span class="lab">С</span><input class="in" id="t-a" type="time" value="${m[1]}"></label><label class="fld"><span class="lab">До</span><input class="in" id="t-b" type="time" value="${m[2]}"></label></div><p class="hint" id="h-t">Можно заполнить одно поле: только «до 15:00» или только «с 18:00».</p></div><p class="mute">Если дела до утра, отметь вечер и следующее утро отдельно.</p>`},
  sum:()=>{const m=same("pay");return head("Только от суммы",`Дни: ${runs(sel).join(", ")}`)+`<div class="fld"><label class="lab" for="t-s">Присылать, если платят от, ₽</label><input class="in" id="t-s" inputmode="numeric" autocomplete="off" value="${m[1]}"><p class="hint" id="h-t">За всю работу в этот день, без пересчёта на 12 часов.</p></div>`}};
 const parent=s=>s=="hours"||s=="sum"?"dates":s=="kind-free"?"pay":s.startsWith("kind-")?"work":FTITLE[s]||s=="ftext"?"form":"home";
@@ -378,6 +386,8 @@ addEventListener("click",e=>{const t=e.target.closest("button");if(!t)return;con
   if(d.all){const ks=KINDS[d.all][1],on=ks.every(k=>P.off.has(k[0]));ks.forEach(k=>{setOn(k[0],on);paintKind(k[0])});t.textContent=grpText(d.all)}});
 addEventListener("change",e=>{const t=e.target,k=t.name;
   if(t.id=="maybe"){P.maybe=t.checked;$("mb").textContent=P.maybe?"Присылать":"Не присылать";return put("maybe",P.maybe)}
+  if(t.id=="online"){P.online=t.checked;$("onl").textContent=onlText();paintCal();return put("online",P.online)}
+  if(t.id.startsWith("w-")){undo=null;const ds=$("g-"+t.id.slice(2)).dataset.g.split(",");for(const d of ds)setOnl(d,t.checked);paintCal();return [...document.querySelectorAll("#marks [data-g]")].find(b=>b.dataset.g.split(",").includes(ds[0]))?.closest(".row").nextElementSibling?.querySelector("input")?.focus({preventScroll:true})}
   if(t.id.startsWith("s-")){const id=t.id.slice(2);setOn(id,t.checked);paintKind(id);if($("f-cond"))$("f-cond").disabled=!t.checked;
     const i=KINDS.findIndex(g=>g[1].some(x=>x[0]==id));if($("all-"+i))$("all-"+i).textContent=grpText(i);return}
   if(k=="mode"){mode=t.value;sel.clear();from=null;msg="";return paintCal()}

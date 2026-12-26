@@ -59,7 +59,7 @@ fieldset:disabled{opacity:.45}
 .sw{position:relative;flex:none;width:78px;height:60px;display:grid;place-items:center}
 .sw .face{padding:0;width:50px;min-height:30px;height:30px;border-radius:15px;background:var(--line);border:0;display:block}
 .sw .face::before{display:block;width:24px;height:24px;margin:3px;border:0;border-radius:50%!important;background:var(--panel);transition:transform .15s}
-.sw input:checked+.face{background:var(--accent)}.sw input:checked+.face::before{transform:translateX(20px)}
+.sw input:checked+.face{background:var(--accent)}.sw input:checked+.face::before{transform:translateX(20px)}.sw input:disabled{cursor:default}.sw input:disabled+.face{opacity:.45}
 .in{display:block;width:100%;min-height:48px;padding:10px 14px;border-radius:12px;border:1px solid var(--line);background:var(--panel)}
 .in[aria-invalid="true"]{border-color:var(--busy)}
 .in:disabled{opacity:.45}
