@@ -98,6 +98,7 @@ NEEDS = {
     "edu": "актёрское образование",
     "exp": "опыт съёмок",
 }
+ONLINE = "онлайн-работу (удалённо, из дома, по видеосвязи)"
 FREE = "(без оплаты, за опыт, TFP, бартер)"
 
 KEEP_DAYS = 3  # a mark this old goes: the bot sends no post older than that
@@ -221,6 +222,7 @@ FIELDS = {
     "hour": _int(50, 100_000),
     "free_off": _bool,
     "free_cond": _line(150),
+    "online": _bool,
     "own": _text(1000),
 }
 
@@ -228,7 +230,8 @@ FIELDS = {
 def patch(answers: dict, change: dict, today: dt.date) -> tuple[dict, list[str]]:
     """The answers with a change to them ({key: value}, None clears), and the
     keys refused: those keep what they had. "off" (kinds not to send), "cond"
-    (conditions by kind) and "days" change by entry, so that two phones, or
+    (conditions by kind), "days" and "onl" (the days whose mark doesn't hold for
+    online work; "online": none does) change by entry, so that two phones, or
     a change sent twice, don't undo each other."""
     new = dict(answers)
     bad = []
@@ -263,6 +266,9 @@ def patch(answers: dict, change: dict, today: dt.date) -> tuple[dict, list[str]]
             raise ValueError
         return _mark(v)
 
+    def online(k, v):
+        return bool(day(k, ["busy"] if v is not None and _bool(v) else None))
+
     for key, value in change.items():
         if key == "off":
             entries(key, value, lambda k, v: kind(k, bool(v)))
@@ -270,6 +276,8 @@ def patch(answers: dict, change: dict, today: dt.date) -> tuple[dict, list[str]]
             entries(key, value, lambda k, v: kind(k, _line(150)(v or "")))
         elif key == "days":
             entries(key, value, day)
+        elif key == "onl":
+            entries(key, value, online)
         elif key in FIELDS:
             try:
                 value = None if value is None else FIELDS[key](value)
@@ -290,6 +298,8 @@ def patch(answers: dict, change: dict, today: dt.date) -> tuple[dict, list[str]]
     if days := new.get("days"):
         old = (today - dt.timedelta(days=KEEP_DAYS)).isoformat()
         new["days"] = {d: m for d, m in sorted(days.items()) if d >= old}
+    if "onl" in new:  # nothing without a mark that says "can't"
+        new["onl"] = {d: True for d in sorted(new["onl"]) if new.get("days", {}).get(d, ["pay"])[0] != "pay"}
     return new, bad
 
 
@@ -399,11 +409,12 @@ def _pay(a: dict) -> str:
 
 def _days(a: dict, day: dt.date) -> str:
     groups: dict[tuple, list[dt.date]] = {}
-    for d, mark in sorted(a.get("days", {}).items()):
-        if (d := dt.date.fromisoformat(d)) >= day:
-            groups.setdefault(tuple(mark), []).append(d)
+    for key, mark in sorted(a.get("days", {}).items()):
+        if (d := dt.date.fromisoformat(key)) >= day:
+            online = not a.get("online") and key in a.get("onl", {})
+            groups.setdefault((tuple(mark), online), []).append(d)
     lines = []
-    for mark, ds in groups.items():
+    for (mark, online), ds in groups.items():
         dates = ", ".join(d.strftime("%d.%m") for d in ds)
         one = len(ds) == 1
         match mark:
@@ -418,6 +429,8 @@ def _days(a: dict, day: dt.date) -> str:
                              f"В другие часы {'этого дня' if one else 'этих дней'} можно.")
             case ("pay", least):
                 lines.append(f"{dates} - присылай, только если оплата не меньше {least} ₽.")
+        if online:
+            lines[-1] += f" Но {ONLINE} присылай и на {f'часы {hours}' if mark[0] == 'hours' else 'эту дату' if one else 'эти даты'}."
     return "Ограничения по датам:\n" + "\n".join(lines) if lines else ""
 
 
@@ -441,4 +454,9 @@ def render(a: dict, day: dt.date) -> str:
         out.append(f"Не присылай роли, где возраст начинается с {n} лет и старше ({n}-{n + 10}, от {n + 5}). "
                    f"Роли, которые начинаются раньше {n}, присылай.")
     out += [_pay(a), _days(a, day), a.get("own", "")]
+    if a.get("online"):  # without marks too: "own" may name hours of every week
+        out.append(f"{_cap(ONLINE)} присылай в любые даты и часы, даже когда я не могу: запреты по датам и времени "
+                   "к ней не относятся. Если нужно куда-то приехать, это не онлайн-работа."
+                   + (" Наименьшая оплата, названная для отдельных дат, действует и для неё."
+                      if any(m[0] == "pay" and d >= day.isoformat() for d, m in a.get("days", {}).items()) else ""))
     return "\n".join(filter(None, out))
