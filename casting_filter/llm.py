@@ -14,7 +14,7 @@ import openai
 from anthropic import AsyncAnthropic
 from openai import AsyncOpenAI
 
-from . import decision, repeats
+from . import decision, gate, repeats
 from .config import Config
 
 log = logging.getLogger(__name__)
@@ -50,6 +50,7 @@ SHORT_HOLD = 600  # s
 MAIN_TIMEOUT = 120  # s; a long draft at high effort takes a while
 MAIN_RETRIES = 1
 DECISION_TIMEOUT = 30  # s
+GATE_TIMEOUT = 10  # s; no retry: without it the full check just runs
 
 
 def _outage(e: BaseException) -> str | None:
@@ -470,6 +471,21 @@ class Classifier:
             v = await self._ask(profile, text, [], date)
             v.text_only = True
             return v
+
+    async def short_check(self, text: str, images: list[bytes], date: dt.datetime | None) -> gate.Gate | None:
+        """The short check of a post (gate.py). None if there is no answer:
+        it only saves money, so a failure is no outage and the full check,
+        with its fallback, decides."""
+        if not self.decision or self.on_fallback() is not None:
+            return None
+        b64s = [base64.b64encode(img).decode() for img in images]
+        try:
+            client = self.client.with_options(timeout=GATE_TIMEOUT, max_retries=0)
+            return gate.answer(await client.post(
+                self.cfg.decision_path, body=gate.body(self.model, text, b64s, date), cast_to=object))
+        except Exception as e:
+            log.info("gate failed, the full check decides: %.300r", e)
+            return None
 
     def _writer(self) -> "Classifier":
         """Who writes a draft: a decision model writes no text, so its

@@ -34,10 +34,10 @@ import openai
 from telethon import Button, TelegramClient, errors, events, functions, types, utils
 from telethon.sessions import SQLiteSession
 
-from . import form, profile
+from . import form, gate, profile
 from .config import Config
 from .decision import MSK
-from .llm import Classifier, NoCredit
+from .llm import Classifier, NoCredit, Verdict
 from .store import Store
 
 log = logging.getLogger("casting_filter")
@@ -2789,8 +2789,23 @@ class App:
         if not quick and self.poll_llm_ok == 0 and self.poll_llm_fail >= LLM_BREAKER:
             return ModelSkipped(f"the model failed {self.poll_llm_fail} times this poll")
         images = await self._images(post)
+        name = f"{getattr(post.entity, 'title', post.peer)}/{post.msg_ids[0]}"
+        skips: dict[int, str] = {}  # who needs no full check, and why
+        if self.cfg.gate:
+            answers = {uid: self.answers(uid) for uid, _ in need}
+            async with self.llm_sem:
+                g = await self.llm.short_check(post.text, images, post.date)
+            self.progress()
+            if g is not None:
+                skips = {uid: why for uid, a in answers.items() if (why := gate.skip(g, a))}
+                log.info("gate %s: %s, skips %d of %d", name, g, len(skips), len(need))
 
         async def one(uid: int, profile: str) -> None:
+            if uid in skips and self.cfg.gate == "on":
+                self.store.add_verdict("no", self._stat_id(uid))
+                log.info("%s for %s: no (gate: %s)", name, uid, skips[uid])
+                self.verdicts[(post.peer, post.msg_ids[0], uid)] = Verdict("no", skips[uid])
+                return
             async with self.llm_sem:
                 started = time.monotonic()
                 v = await self.llm.classify(profile, post.text, images, post.date)
@@ -2800,6 +2815,9 @@ class App:
             by = f" by {v.model}" if v.model and v.model != self.llm.model else ""  # the fallback
             log.info("%s/%s for %s: %s (%s) [%s] %.0fs%s", getattr(post.entity, "title", post.peer),
                      post.msg_ids[0], uid, v.verdict, v.reason or v.odds, _tokens(v), took, by)
+            if uid in skips:  # GATE=log
+                log.info("gate would skip %s for %s (%s), full check: %s%s", name, uid, skips[uid], v.verdict,
+                         "" if v.verdict == "no" else ", DIFFERS")
             self.verdicts[(post.peer, post.msg_ids[0], uid)] = v
             for shadow in self.shadows:
                 if len(self.shadow_tasks) >= SHADOW_BACKLOG:
@@ -2816,6 +2834,7 @@ class App:
             if isinstance(r, BaseException) and not isinstance(r, Exception):
                 raise r  # a cancel, not a model failure
         failed = [r for r in results if isinstance(r, Exception)]
+        # A skip by the gate is an answer of the model too.
         self.poll_llm_ok += len(results) - len(failed)
         if not failed:
             self.llm_last_ok = True
