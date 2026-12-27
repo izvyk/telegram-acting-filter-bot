@@ -2763,7 +2763,8 @@ class App:
                             log.info("user %s can't be reached (%r): post %s/%s dropped for them",
                                      uid, e, post.peer, post.msg_ids[0])
                     self._done(post, uid, keys)
-                    self.handled_at = time.time()
+                    if v.model:  # not a skip by the gate, which shows nothing about full checks
+                        self.handled_at = time.time()
                 except (errors.FloodWaitError, errors.UnauthorizedError):
                     raise
                 except Exception as e:
@@ -2790,21 +2791,20 @@ class App:
             return ModelSkipped(f"the model failed {self.poll_llm_fail} times this poll")
         images = await self._images(post)
         name = f"{getattr(post.entity, 'title', post.peer)}/{post.msg_ids[0]}"
-        skips: dict[int, str] = {}  # who needs no full check, and why
-        if self.cfg.gate:
-            answers = {uid: self.answers(uid) for uid, _ in need}
+        skips: dict[int, list[str]] = {}  # who needs no full check, and why
+        if self.cfg.gate == "on":
             async with self.llm_sem:
                 g = await self.llm.short_check(post.text, images, post.date)
             self.progress()
             if g is not None:
-                skips = {uid: why for uid, a in answers.items() if (why := gate.skip(g, a))}
+                skips = {uid: why for uid, _ in need if (why := gate.skip(g, self.answers(uid)))}
                 log.info("gate %s: %s, skips %d of %d", name, g, len(skips), len(need))
 
         async def one(uid: int, profile: str) -> None:
-            if uid in skips and self.cfg.gate == "on":
+            if uid in skips:
                 self.store.add_verdict("no", self._stat_id(uid))
-                log.info("%s for %s: no (gate: %s)", name, uid, skips[uid])
-                self.verdicts[(post.peer, post.msg_ids[0], uid)] = Verdict("no", skips[uid])
+                log.info("%s for %s: no (gate: %s)", name, uid, ", ".join(skips[uid]))
+                self.verdicts[(post.peer, post.msg_ids[0], uid)] = Verdict("no", ", ".join(skips[uid]))
                 return
             async with self.llm_sem:
                 started = time.monotonic()
@@ -2815,9 +2815,6 @@ class App:
             by = f" by {v.model}" if v.model and v.model != self.llm.model else ""  # the fallback
             log.info("%s/%s for %s: %s (%s) [%s] %.0fs%s", getattr(post.entity, "title", post.peer),
                      post.msg_ids[0], uid, v.verdict, v.reason or v.odds, _tokens(v), took, by)
-            if uid in skips:  # GATE=log
-                log.info("gate would skip %s for %s (%s), full check: %s%s", name, uid, skips[uid], v.verdict,
-                         "" if v.verdict == "no" else ", DIFFERS")
             self.verdicts[(post.peer, post.msg_ids[0], uid)] = v
             for shadow in self.shadows:
                 if len(self.shadow_tasks) >= SHADOW_BACKLOG:
@@ -2834,10 +2831,18 @@ class App:
             if isinstance(r, BaseException) and not isinstance(r, Exception):
                 raise r  # a cancel, not a model failure
         failed = [r for r in results if isinstance(r, Exception)]
-        # A skip by the gate is an answer of the model too.
-        self.poll_llm_ok += len(results) - len(failed)
+        # A skip by the gate doesn't show that full checks work.
+        full = len(results) - len(skips) - len(failed)
+        self.poll_llm_ok += full
+        if self.cfg.gate == "log":
+            done = {uid: v for uid, _ in need if (v := self.verdicts.get((post.peer, post.msg_ids[0], uid)))}
+            if done and len(self.shadow_tasks) < SHADOW_BACKLOG:
+                task = asyncio.create_task(self._gate_log(post, name, images, done))
+                self.shadow_tasks.add(task)
+                task.add_done_callback(self.shadow_tasks.discard)
         if not failed:
-            self.llm_last_ok = True
+            if full:
+                self.llm_last_ok = True
             return None
         if quick:
             return failed[0]
@@ -2848,6 +2853,26 @@ class App:
         self.poll_llm_error = failed[0]
         self.llm_last_ok = False
         return failed[0]
+
+    async def _gate_log(self, post: Post, name: str, images: list[bytes], done: dict[int, Verdict]) -> None:
+        """GATE=log: what the gate would skip, next to the full checks' verdicts,
+        to the log only. After them and in the background: it holds nothing up."""
+        try:
+            async with self.shadow_sem:
+                g = await self.llm.short_check(post.text, images, post.date)
+            if g is None:
+                return
+            log.info("gate %s: %s", name, g)
+            for uid, v in done.items():
+                answers = self.answers(uid)
+                if not (why := gate.reasons(g, answers)):
+                    continue
+                sent = v.verdict == "yes" or (v.verdict == "maybe" and self.wants_maybe(uid))
+                log.info("gate would %s %s for %s (%s), full check: %s%s%s",
+                         "skip" if gate.skip(g, answers) else "keep (own words)", name, uid, ", ".join(why), v.verdict,
+                         f" by {v.model}" if v.model != self.llm.model else "", ", DIFFERS" if sent else "")
+        except Exception:
+            log.exception("gate log")
 
     async def _shadow(self, shadow: Classifier, post: Post, uid: int, profile: str,
                       images: list[bytes], main: str, by: str = "") -> None:

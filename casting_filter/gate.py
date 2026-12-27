@@ -40,12 +40,12 @@ SEX = {
 AGES = [(0, 13), (14, 17), (18, 24), (25, 29), (30, 34), (35, 39), (40, 49), (50, 120)]
 
 
-def _age(which: str, edge: str) -> dict:
+def _age(which: str, edge: str, open_: str) -> dict:
     return {
         "type": "choice",
         "instructions": f"Какой {which} возраст подходит в посте? Посмотри на все роли и всю работу и возьми {edge}. "
-                        "Год рождения переводи в возраст по сегодняшней дате. Если хотя бы у одной роли возраст не "
-                        "назван числом, выбирай «any».",
+                        f"Год рождения переводи в возраст по сегодняшней дате. Если хотя бы у одной роли {open_} или "
+                        "возраст не назван числом, выбирай «any».",
         "criteria": {
             **{f"a{lo}": f"{lo}-{hi} лет" if hi < 100 else f"{lo} лет и старше" for lo, hi in AGES},
             "any": "Возраст не назван, назван не у всех ролей, неясен или не ограничен с этой стороны; "
@@ -57,8 +57,8 @@ def _age(which: str, edge: str) -> dict:
 QUESTIONS = {
     "kind": decision.QUESTIONS["kind"],
     "sex": SEX,
-    "youngest": _age("самый младший", "самую низкую нижнюю границу"),
-    "oldest": _age("самый старший", "самую высокую верхнюю границу"),
+    "youngest": _age("самый младший", "самую низкую нижнюю границу", "нет нижней границы («до 60»)"),
+    "oldest": _age("самый старший", "самую высокую верхнюю границу", "нет верхней границы («от 18», «40+»)"),
 }
 
 
@@ -72,8 +72,8 @@ class Gate:
 
     def __str__(self) -> str:
         def top(ages: dict[int, float]) -> str:
-            lo = max(ages, key=ages.get, default=None)
-            return f"{lo}+ {ages[lo]:.2f}" if lo is not None else "-"
+            lo, rest = max(ages, key=ages.get), 1 - sum(ages.values())
+            return f"{lo}+ {ages[lo]:.2f}" if ages[lo] > rest else f"any {rest:.2f}"
         return (f"offer {self.offer:.2f} m/f {self.sex['m']:.2f}/{self.sex['f']:.2f} "
                 f"youngest {top(self.youngest)} oldest {top(self.oldest)} [{self.tokens}]")
 
@@ -105,27 +105,38 @@ def answer(reply) -> Gate:
                 {lo: p.get(f"oldest.a{lo}", 0.0) for lo, _ in AGES}, tokens)
 
 
-def skip(g: Gate, answers: dict) -> str | None:
-    """Why this post needs no full check for this person, or None. Sex and
-    age only by answers castings go by ("started"): a profile sent as a text
-    has none here."""
-    if g.offer <= 1 - SURE:
-        return "nobody is sought"
+def reasons(g: Gate, answers: dict) -> list[str]:
+    """Every reason this post doesn't fit this person. Sex and age only by
+    answers castings go by ("started"): a profile sent as a text has none
+    here."""
+    out = ["nobody is sought"] if g.offer <= 1 - SURE else []
     if not answers.get("started"):
-        return None
+        return out
     other = {"m": "f", "f": "m"}.get(answers.get("sex"))
     if other and g.sex[other] >= SURE:
-        return "only the other sex"
+        out.append("only the other sex")
     play, age = answers.get("play"), answers.get("age")
     ages = [*(play or []), *([age] if age else [])]
     if not ages:
-        return None
+        return out
     # A group the person's ages reach into is left to the full check.
     if sum(g.oldest[lo] for lo, hi in AGES if hi < min(ages)) >= SURE:
-        return "only younger"
+        out.append("only younger")
     older = answers.get("older")
     if not (older and play and play[0] < older <= play[1]):  # as in profile.render
         older = max(ages) + 1
     if sum(g.youngest[lo] for lo, _ in AGES if lo >= older) >= SURE:
-        return "only older"
-    return None
+        out.append("only older")
+    return out
+
+
+def own_words(answers: dict) -> bool:
+    """Whether the profile has something this check doesn't read and that may
+    widen sex or age ("присылай и детские: дочь 7 лет")."""
+    return bool(answers.get("own") or answers.get("cond"))
+
+
+def skip(g: Gate, answers: dict) -> list[str]:
+    """The reasons good enough to skip the full check, if any."""
+    found = reasons(g, answers)
+    return [r for r in found if r == "nobody is sought"] if own_words(answers) else found

@@ -1,6 +1,7 @@
 """Asks a model whether a post is a casting that may fit the actor: Claude
 models through Anthropic's API, any other through an OpenAI-compatible one."""
 
+import asyncio
 import base64
 import datetime as dt
 import json
@@ -50,7 +51,7 @@ SHORT_HOLD = 600  # s
 MAIN_TIMEOUT = 120  # s; a long draft at high effort takes a while
 MAIN_RETRIES = 1
 DECISION_TIMEOUT = 30  # s
-GATE_TIMEOUT = 10  # s; no retry: without it the full check just runs
+GATE_TIMEOUT = 10  # s, in all; no retry: without it the full check just runs
 
 
 def _outage(e: BaseException) -> str | None:
@@ -481,8 +482,11 @@ class Classifier:
         b64s = [base64.b64encode(img).decode() for img in images]
         try:
             client = self.client.with_options(timeout=GATE_TIMEOUT, max_retries=0)
-            return gate.answer(await client.post(
-                self.cfg.decision_path, body=gate.body(self.model, text, b64s, date), cast_to=object))
+            # The SDK's timeout is per read: a trickling reply could go on.
+            async with asyncio.timeout(GATE_TIMEOUT):
+                reply = await client.post(
+                    self.cfg.decision_path, body=gate.body(self.model, text, b64s, date), cast_to=object)
+            return gate.answer(reply)
         except Exception as e:
             log.info("gate failed, the full check decides: %.300r", e)
             return None
