@@ -2792,13 +2792,12 @@ class App:
         images = await self._images(post)
         name = f"{getattr(post.entity, 'title', post.peer)}/{post.msg_ids[0]}"
         skips: dict[int, list[str]] = {}  # who needs no full check, and why
-        if self.cfg.gate == "on":
-            async with self.llm_sem:
-                g = await self.llm.short_check(post.text, images, post.date)
-            self.progress()
-            if g is not None:
-                skips = {uid: why for uid, _ in need if (why := gate.skip(g, self.answers(uid)))}
-                log.info("gate %s: %s, skips %d of %d", name, g, len(skips), len(need))
+        async with self.llm_sem:
+            g = await self.llm.short_check(post.text, images, post.date)
+        self.progress()
+        if g is not None:
+            skips = {uid: why for uid, _ in need if (why := gate.skip(g, self.answers(uid)))}
+            log.info("gate %s: %s, skips %d of %d", name, g, len(skips), len(need))
 
         async def one(uid: int, profile: str) -> None:
             if uid in skips:
@@ -2834,12 +2833,6 @@ class App:
         # A skip by the gate doesn't show that full checks work.
         full = len(results) - len(skips) - len(failed)
         self.poll_llm_ok += full
-        if self.cfg.gate == "log":
-            done = {uid: v for uid, _ in need if (v := self.verdicts.get((post.peer, post.msg_ids[0], uid)))}
-            if done and len(self.shadow_tasks) < SHADOW_BACKLOG:
-                task = asyncio.create_task(self._gate_log(post, name, images, done))
-                self.shadow_tasks.add(task)
-                task.add_done_callback(self.shadow_tasks.discard)
         if not failed:
             if full:
                 self.llm_last_ok = True
@@ -2853,26 +2846,6 @@ class App:
         self.poll_llm_error = failed[0]
         self.llm_last_ok = False
         return failed[0]
-
-    async def _gate_log(self, post: Post, name: str, images: list[bytes], done: dict[int, Verdict]) -> None:
-        """GATE=log: what the gate would skip, next to the full checks' verdicts,
-        to the log only. After them and in the background: it holds nothing up."""
-        try:
-            async with self.shadow_sem:
-                g = await self.llm.short_check(post.text, images, post.date)
-            if g is None:
-                return
-            log.info("gate %s: %s", name, g)
-            for uid, v in done.items():
-                answers = self.answers(uid)
-                if not (why := gate.reasons(g, answers)):
-                    continue
-                sent = v.verdict == "yes" or (v.verdict == "maybe" and self.wants_maybe(uid))
-                log.info("gate would %s %s for %s (%s), full check: %s%s%s",
-                         "skip" if gate.skip(g, answers) else "keep (own words)", name, uid, ", ".join(why), v.verdict,
-                         f" by {v.model}" if v.model != self.llm.model else "", ", DIFFERS" if sent else "")
-        except Exception:
-            log.exception("gate log")
 
     async def _shadow(self, shadow: Classifier, post: Post, uid: int, profile: str,
                       images: list[bytes], main: str, by: str = "") -> None:

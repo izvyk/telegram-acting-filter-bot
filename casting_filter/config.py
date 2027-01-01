@@ -84,9 +84,6 @@ class Config:
     # too, with /admin). They get no castings unless invited.
     admin_ids: frozenset[int] = frozenset()
     decision_path: str = "/decisions"
-    # A short check of each post for everyone, before the full ones (gate.py):
-    # "on"; "log": only log what it would skip; "": none.
-    gate: str = ""
     # The Mini App (worker/): its public https address, and the unix socket
     # its requests come to (web.py). Empty: profiles are texts in the chat.
     webapp_url: str = ""
@@ -108,11 +105,6 @@ class Config:
         if _decision(model) and not fallback:
             raise SystemExit("a decision model as LLM_MODEL needs LLM_FALLBACK_MODEL: a model that writes "
                              "answers for it in an outage and writes texts")
-        gate = os.environ.get("GATE", "").strip().lower()
-        if gate not in ("", "log", "on"):
-            raise SystemExit("GATE must be on, log or empty")
-        if gate and not _decision(model):
-            raise SystemExit("GATE needs a decision model as LLM_MODEL")
         main = (model, *fallback.split(), *([apply_model] if apply_token and apply_model else []))
         every = (*main, *(s[0] for s in shadow))
         claude = [m for m in every if m.startswith("claude-")]
@@ -145,5 +137,4 @@ class Config:
             webapp_url=os.environ.get("WEBAPP_URL", "").strip().rstrip("/"),
             webapp_socket=os.environ.get("WEBAPP_SOCKET", "").strip(),
             decision_path="/" + os.environ.get("DECISION_PATH", "/decisions").strip().strip("/"),
-            gate=gate,
         )

@@ -108,7 +108,7 @@ in
       description = ''
         Other environment variables, see casting_filter/config.py:
         LLM_BASE_URL, LLM_MODEL, LLM_REASONING_EFFORT, LLM_SHADOW_MODELS,
-        LLM_FALLBACK_MODEL, DECISION_BASE_URL, GATE, LOG_LEVEL.
+        LLM_FALLBACK_MODEL, DECISION_BASE_URL, LOG_LEVEL.
       '';
     };
   };

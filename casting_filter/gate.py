@@ -4,9 +4,10 @@ profile in it, so one answer serves everyone; the code compares it with each
 one's sex and age. Most of a full check is its nine questions, so this costs
 a fraction of one.
 
-It only skips what it is sure of; anything else goes to the full check. Not
-measured on labeled posts yet: GATE=log logs what it would have skipped next
-to the full check's verdict.
+It only skips what it is sure of; anything else goes to the full check.
+Measured next to the full checks on 28.12.2026-01.01.2027 (633 posts, 3
+people, 1609 full checks): it would have skipped 985, one of them of a post
+the full check sent (a "maybe"; 212 were sent), for 43% fewer tokens.
 
 Why these: of 3833 full checks in a week of December 2026, 33% failed most
 on "kind" and 29% on "role" (sex and age). Not asked, since a question costs
@@ -105,10 +106,11 @@ def answer(reply) -> Gate:
                 {lo: p.get(f"oldest.a{lo}", 0.0) for lo, _ in AGES}, tokens)
 
 
-def reasons(g: Gate, answers: dict) -> list[str]:
-    """Every reason this post doesn't fit this person. Sex and age only by
+def skip(g: Gate, answers: dict) -> list[str]:
+    """Every reason to skip the full check for this person. Sex and age only by
     answers castings go by ("started"): a profile sent as a text has none
-    here."""
+    here. What someone writes in their own words doesn't widen them: the Mini
+    App says so by the field."""
     out = ["nobody is sought"] if g.offer <= 1 - SURE else []
     if not answers.get("started"):
         return out
@@ -128,15 +130,3 @@ def reasons(g: Gate, answers: dict) -> list[str]:
     if sum(g.youngest[lo] for lo, _ in AGES if lo >= older) >= SURE:
         out.append("only older")
     return out
-
-
-def own_words(answers: dict) -> bool:
-    """Whether the profile has something this check doesn't read and that may
-    widen sex or age ("присылай и детские: дочь 7 лет")."""
-    return bool(answers.get("own") or answers.get("cond"))
-
-
-def skip(g: Gate, answers: dict) -> list[str]:
-    """The reasons good enough to skip the full check, if any."""
-    found = reasons(g, answers)
-    return [r for r in found if r == "nobody is sought"] if own_words(answers) else found
