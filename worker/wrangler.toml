@@ -1,5 +1,6 @@
-# Deployed by hand, see "Mini App" in the README: the hostname and the bot's
-# id are given on the command line and stay out of this public repo.
+# Cloudflare deploys it on every push to main, see "Mini App" in the README:
+# the hostname and the bot's id are in the deploy command in Cloudflare's
+# settings and stay out of this public repo.
 name = "casting-profile"
 main = "src/index.js"
 compatibility_date = "2026-12-01"

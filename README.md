@@ -128,7 +128,7 @@ Telegram передаёт странице подписанные данные �
 
 1. В NixOS: `services.casting-filter.webappUrl = "https://<имя>";` и в ingress туннеля `"<имя>" = { service = "unix:/run/casting-filter/web.sock"; path = "^/api/profile$"; };`.
 2. DNS: CNAME `<имя>` на `<id туннеля>.cfargotunnel.com`, проксируемый.
-3. Из папки `worker`: `nix run nixpkgs#wrangler -- login`, потом `nix run nixpkgs#wrangler -- deploy --route "<имя>/*" --var BOT_ID:<число до двоеточия в токене бота>`. Так же выкладываются изменения страницы: автодеплой сервера их не трогает. На бесплатном тарифе у Worker есть дневной лимит запросов; чтобы после него запросы не шли мимо проверки прямо к боту, поставь маршруту «Fail closed» (поле `request_limit_fail_open: false` в API).
+3. Из папки `worker`: `nix run nixpkgs#wrangler -- login`, потом `nix run nixpkgs#wrangler -- deploy --route "<имя>/*" --var BOT_ID:<число до двоеточия в токене бота>`. Это первая выкладка. Дальше изменения страницы выкладывает сам Cloudflare при каждом пуше в `main`, если подключить к Worker этот репозиторий (Settings → Builds: ветка `main`, папка `worker`, команда `npx wrangler deploy` с теми же `--route` и `--var`). Автодеплой сервера страницу не трогает. На бесплатном тарифе у Worker есть дневной лимит запросов; чтобы после него запросы не шли мимо проверки прямо к боту, поставь маршруту «Fail closed» (поле `request_limit_fail_open: false` в API).
 4. Если в Cloudflare Access включён запрет для адресов без приложения, добавь для `<имя>` приложение с политикой Bypass.
 
 Без `webappUrl` бот ничего не слушает и работает с текстовыми профилями.
